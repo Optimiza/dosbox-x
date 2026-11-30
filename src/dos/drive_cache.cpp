@@ -153,6 +153,69 @@ DOS_Drive_Cache::ReadIndex* DOS_Drive_Cache::ReadIndexOf(CFileInfo* dir) {
     return (readIndex && readIndex->dir==dir) ? readIndex : nullptr;
 }
 
+bool DOS_ShortNameWithSpace(const char* name) {
+    if (!strchr(name,' ') || name[0]==' ' || name[0]=='.') return false;
+    const char* dot = strchr(name,'.');
+    const size_t len = dot ? (size_t)(dot-name) : strlen(name);
+    if (name[len-1]==' ') return false;
+    if (dot && (dot[1]==0 || dot[strlen(dot)-1]==' ')) return false;
+    char probe[CROSS_LEN];
+    safe_strncpy(probe,name,CROSS_LEN);
+    for (char* p=probe; *p; p++) if (*p==' ') *p='_';
+    return !filename_not_8x3(probe);
+}
+
+static void UpperName(const char* name, char* upper) {
+    safe_strncpy(upper,name,CROSS_LEN);
+    if (IS_PC98_ARCH || isDBCSCP()) DBCS_upcase(upper);
+    else upcase(upper);
+}
+
+/* The names with a space ReadDir has given in the directory it is reading. During the read that
+ * directory's list is not sorted, so FindSpaced cannot tell whether such a name is taken, and on
+ * a host that tells case apart two names can upper-case to one. A name with a space never equals
+ * a generated alias or a name without one, so these are the only names it can meet. */
+static DOS_Drive_Cache::CFileInfo* spaced_dir = NULL;
+static std::unordered_set<std::string> spaced_names;
+
+/* A directory's names with a space, each to the short name (the alias) of the entry that holds it.
+ * Made from fileList the first time it is asked and kept as entries are made; an entry that has
+ * left fileList is found missing when its name is next asked. */
+struct DOS_Drive_Cache::SpacedNames : std::unordered_map<std::string, std::string> {};
+
+DOS_Drive_Cache::CFileInfo::~CFileInfo(void) {
+    for (uint32_t i=0; i<fileList.size(); i++) delete fileList[i];
+    fileList.clear();
+    longNameList.clear();
+    delete spacedNames;
+}
+
+// Where in curDir->fileList the entry is that holds name (upper case) as its name with a space; -1
+// if none does. Outside a read only: fileList is in strcmp order of the short names.
+Bits DOS_Drive_Cache::FindSpaced(CFileInfo* curDir, const char* name) {
+    char upper[CROSS_LEN];
+    if (!curDir->spacedNames) {
+        curDir->spacedNames = new SpacedNames;
+        for (CFileInfo* info : curDir->fileList)
+            if (info->spaced) {
+                UpperName(info->orgname,upper);
+                (*curDir->spacedNames)[upper] = info->shortname;
+            }
+    }
+    const auto found = curDir->spacedNames->find(name);
+    if (found == curDir->spacedNames->end()) return -1;
+    const std::vector<CFileInfo*>& list = curDir->fileList;
+    auto it = std::lower_bound(list.begin(), list.end(), found->second.c_str(),
+        [](CFileInfo* const &a, const char* b) { return strcmp(a->shortname,b)<0; });
+    for (; it!=list.end() && !strcmp((*it)->shortname,found->second.c_str()); ++it) {
+        if (!(*it)->spaced) continue;
+        UpperName((*it)->orgname,upper);
+        if (!strcmp(upper,name)) return (Bits)(it-list.begin());
+    }
+    curDir->spacedNames->erase(found);
+    return -1;
+}
+
 DOS_Drive_Cache::DOS_Drive_Cache(void) {
     dirBase         = new CFileInfo;
     save_dir        = nullptr;
@@ -566,6 +629,8 @@ void DOS_Drive_Cache::CacheOut(const char* path, bool ignoreLastDir) {
     dir->fileList.clear();
     dir->longNameList.clear();
     dir->longNameListSorted = true;
+    delete dir->spacedNames;
+    dir->spacedNames = nullptr;
     save_dir = nullptr;
 }
 
@@ -593,7 +658,8 @@ bool DOS_Drive_Cache::GetShortName(const char* fullname, char* shortname) {
 #else
         if (strcmp(pos,curDir->longNameList[i]->orgname) == 0) {
 #endif
-            strcpy(shortname,curDir->longNameList[i]->shortname);
+            if (!uselfn && curDir->longNameList[i]->spaced) UpperName(pos,shortname);
+            else strcpy(shortname,curDir->longNameList[i]->shortname);
             return true;
         }
     }
@@ -746,6 +812,18 @@ Bits DOS_Drive_Cache::GetLongName(CFileInfo* curDir, char* shortName) {
 			return mid;
 		};
 	}
+	/* A name DOS holds with a space answers in both modes, as the entry's alias does: the emulator
+	 * keeps a path it read in one mode (the current directory, quickrun's and HostAppRun's names)
+	 * and uses it in the other */
+	if (strchr(shortName,' ') && curDir != spaced_dir) {
+		char upper[CROSS_LEN];
+		UpperName(shortName,upper);
+		const Bits nr = FindSpaced(curDir,upper);
+		if (nr>=0) {
+			strcpy(shortName,curDir->fileList[(size_t)nr]->orgname);
+			return nr;
+		}
+	}
 	if (uselfn && strlen(shortName)) {
 		for (Bitu i=0; i<filelist_size; i++) {
 			if (!strcasecmp(shortName,curDir->fileList[i]->orgname)) {
@@ -772,6 +850,13 @@ Bits DOS_Drive_Cache::GetLongName(CFileInfo* curDir, char* shortName) {
 #endif
     // not available
     return -1;
+}
+
+/* Whether pattern, a name without wildcards, asks by its alias for the entry the last FindNext
+ * gave by its name with a space: it answers to both, so DOS_GetSFNPath reaches a path kept in
+ * short form from long names on (the current directory) once they are off */
+bool DOS_Drive_Cache::FoundByAlias(const char* pattern) const {
+    return foundAlias[0] && !strpbrk(pattern,"*?") && WildFileCmp(foundAlias,pattern);
 }
 
 bool DOS_Drive_Cache::RemoveSpaces(char* str) {
@@ -1073,6 +1158,19 @@ char* DOS_Drive_Cache::CreateEntry(CFileInfo* dir, const char* name, const char*
 
     // Check for long filenames...
     if (sname[0]==0) CreateShortName(dir, info);
+
+    /* A name DOS holds with a space inside is the entry's own too, unless another entry has it: the
+     * name 4Eh lists with long file names off. Its alias is made as for any long name and listed
+     * with them on, so neither name depends on the mode a folder was read in. */
+    char upper[CROSS_LEN];
+    if (strchr(name,' ') && (UpperName(name,upper), DOS_ShortNameWithSpace(upper))) {
+        if (dir == spaced_dir) info->spaced = spaced_names.insert(upper).second;
+        else if (FindSpaced(dir,upper) < 0) {
+            info->spaced = true;
+            (*dir->spacedNames)[upper] = info->shortname;
+        }
+    }
+
     else if (ReadIndex* const index = ReadIndexOf(dir)) index->Take(info->shortname);
 
     // keep list sorted (so GetLongName works correctly, used by CreateShortName in this routine)
@@ -1110,6 +1208,7 @@ void DOS_Drive_Cache::CopyEntry(CFileInfo* dir, CFileInfo* from) {
     strcpy(info->shortname, from->shortname);
     info->shortNr = from->shortNr;
     info->isDir = from->isDir;
+    info->spaced = from->spaced;
 
     dir->fileList.push_back(info);
 }
@@ -1133,6 +1232,10 @@ bool DOS_Drive_Cache::ReadDir(uint16_t id, char* &result, char * &lresult) {
         bool is_directory;
         {   // the entries are numbered as read only until the sort
             ReadIndex index(dirSearch[id], readIndex);
+            spaced_dir = dirSearch[id];
+            spaced_names.clear();
+            delete dirSearch[id]->spacedNames;
+            dirSearch[id]->spacedNames = nullptr;
             if (drive->read_directory_first(dirp, dir_name, dir_sname, is_directory)) {
                 CreateEntry(dirSearch[id], dir_name, dir_sname, is_directory, /*skip search*/true);
                 while (drive->read_directory_next(dirp, dir_name, dir_sname, is_directory)) {
@@ -1146,6 +1249,8 @@ bool DOS_Drive_Cache::ReadDir(uint16_t id, char* &result, char * &lresult) {
                 ShortNameBase(info->orgname, buffer, name, len);
                 CreateAlias(dirSearch[id], info, name, len);
             }
+            spaced_dir = NULL;
+            spaced_names.clear();
         }
 
         // Insertion skipped sorting, now sort in one go, which should be faster when faced with many files
@@ -1182,8 +1287,12 @@ bool DOS_Drive_Cache::SetResult(CFileInfo* dir, char* &result, char* &lresult, B
 
     if (entryNr>=dir->fileList.size()) return false;
     CFileInfo* info = dir->fileList[entryNr];
-    // copy filename, short version
-    strcpy(res,info->shortname);
+    // copy filename, short version: with long file names off, a name DOS holds with a space
+    foundAlias[0] = 0;
+    if (!uselfn && info->spaced) {
+        UpperName(info->orgname,res);
+        strcpy(foundAlias,info->shortname);
+    } else strcpy(res,info->shortname);
     strcpy(lres,info->orgname);
     // Set to next Entry
     dir->nextEntry = entryNr+1;
@@ -1191,7 +1300,7 @@ bool DOS_Drive_Cache::SetResult(CFileInfo* dir, char* &result, char* &lresult, B
 }
 
 // FindFirst / FindNext
-bool DOS_Drive_Cache::FindFirst(char* path, uint16_t& id) {
+bool DOS_Drive_Cache::FindFirst(char* path, uint16_t& id, const char* pattern) {
     uint16_t  dirID;
     // Cache directory in
     if (!OpenDir(path,dirID)) return false;
@@ -1231,31 +1340,106 @@ bool DOS_Drive_Cache::FindFirst(char* path, uint16_t& id) {
     dirFindFirstDir[dirFindFirstID] = SearchDir();
     dirFindFirstDir[dirFindFirstID].path = dirPath;
 
+    // A pattern without wildcards matches one entry at most, unless two entries share a name.
+    // Copy that entry alone, picked by the test the drive's FindNext applies, instead of the
+    // whole directory. Two or more matches take the copy below: sorting it sets their order.
+    if (!strpbrk(pattern,"*?") && strlen(path)+strlen(pattern)+2<=CROSS_LEN) {
+        CFileInfo* match = nullptr;
+        Bitu matches = 0;
+        for (Bitu i=0; i<dirSearch[dirID]->fileList.size() && matches<2; i++) {
+            CFileInfo* entry = dirSearch[dirID]->fileList[i];
+            /* Every name the entry answers to, as the drive's FindNext tests them: its alias, the
+             * name SetResult gives (with long file names off a name DOS holds with a space, upper
+             * cased), and its long name. */
+            char upper[CROSS_LEN];
+            const char* name = entry->shortname;
+            if (!uselfn && entry->spaced) { UpperName(entry->orgname,upper); name = upper; }
+            if (WildFileCmp(entry->shortname,pattern) || WildFileCmp(name,pattern) || LWildFileCmp(entry->orgname,pattern)) {
+                match = entry;
+                matches++;
+            }
+        }
+        if (matches<2) {
+            CFileInfo* search = dirFindFirst[dirFindFirstID];
+            if (match) CopyEntry(search,match);
+            // The directory, then the pattern, each with its terminator: what FindNext needs
+            // to go on through the directory when it comes with another pattern.
+            strcpy(search->orgname,path);
+            strcpy(search->orgname+strlen(path)+1,pattern);
+            id = dirFindFirstID;
+            return true;
+        }
+    }
+
     // Copy entries to use with FindNext
     for (Bitu i=0; i<dirSearch[dirID]->fileList.size(); i++) {
         CopyEntry(dirFindFirst[dirFindFirstID],dirSearch[dirID]->fileList[i]);
     }
-    // Now re-sort the fileList accordingly to output
-    switch (sortDirType) {
-        case ALPHABETICAL       : break;
-//      case ALPHABETICAL       : std::sort(dirFindFirst[dirFindFirstID]->fileList.begin(), dirFindFirst[dirFindFirstID]->fileList.end(), SortByName);      break;
-        case DIRALPHABETICAL    : std::sort(dirFindFirst[dirFindFirstID]->fileList.begin(), dirFindFirst[dirFindFirstID]->fileList.end(), SortByDirName);       break;
-        case ALPHABETICALREV    : std::sort(dirFindFirst[dirFindFirstID]->fileList.begin(), dirFindFirst[dirFindFirstID]->fileList.end(), SortByNameRev);       break;
-        case DIRALPHABETICALREV : std::sort(dirFindFirst[dirFindFirstID]->fileList.begin(), dirFindFirst[dirFindFirstID]->fileList.end(), SortByDirNameRev);    break;
-        case NOSORT             : break;
-    }
+    SortSearch(dirFindFirst[dirFindFirstID]);
 
 //  LOG(LOG_DOSMISC,LOG_ERROR)("DIRCACHE: FindFirst : %s (ID:%02X)",path,dirFindFirstID);
     id = dirFindFirstID;
     return true;
 }
 
-bool DOS_Drive_Cache::FindNext(uint16_t id, char* &result, char* &lresult) {
+void DOS_Drive_Cache::SortSearch(CFileInfo* search) {
+    // Now re-sort the fileList accordingly to output
+    switch (sortDirType) {
+        case ALPHABETICAL       : break;
+//      case ALPHABETICAL       : std::sort(search->fileList.begin(), search->fileList.end(), SortByName);      break;
+        case DIRALPHABETICAL    : std::sort(search->fileList.begin(), search->fileList.end(), SortByDirName);       break;
+        case ALPHABETICALREV    : std::sort(search->fileList.begin(), search->fileList.end(), SortByNameRev);       break;
+        case DIRALPHABETICALREV : std::sort(search->fileList.begin(), search->fileList.end(), SortByDirNameRev);    break;
+        case NOSORT             : break;
+    }
+}
+
+// Gives the search of an exact name the sorted copy of its directory in place of its one entry,
+// with nextEntry where a search that held that copy from its FindFirst would be: at the start
+// if the entry was not handed out yet, right behind it if it was.
+void DOS_Drive_Cache::WidenSearch(uint16_t id) {
+    CFileInfo* search = dirFindFirst[id];
+    CFileInfo* held = nullptr;
+    if (search->nextEntry>0) held = search->fileList[0];
+    else if (!search->fileList.empty()) delete search->fileList[0];
+    search->fileList.clear();
+    search->nextEntry = 0;
+
+    // The path FindFirst was given names the search's directory only until that directory is
+    // renamed or removed: then it names none, or another one, and a rename's own path is the
+    // one the cache resolves it by since.
+    const SearchDir& where = dirFindFirstDir[id];
+    const char* dirpath = where.state==SearchDir::RENAMED ? where.path.c_str() : search->orgname;
+    uint16_t dirID;
+    bool placed = false;
+    if (where.state!=SearchDir::REMOVED && OpenDir(dirpath,dirID)) {
+        for (Bitu i=0; i<dirSearch[dirID]->fileList.size(); i++) {
+            CFileInfo* entry = dirSearch[dirID]->fileList[i];
+            if (held && !placed && !strcmp(entry->shortname,held->shortname) && !strcmp(entry->orgname,held->orgname)) {
+                search->fileList.push_back(held);
+                placed = true;
+            } else {
+                CopyEntry(search,entry);
+            }
+        }
+    }
+    search->orgname[0] = 0;
+    // An entry the directory has lost since keeps its place in the order.
+    if (held && !placed) search->fileList.push_back(held);
+    SortSearch(search);
+    if (held) search->nextEntry = (Bitu)(std::find(search->fileList.begin(),search->fileList.end(),held)-search->fileList.begin())+1;
+}
+
+bool DOS_Drive_Cache::FindNext(uint16_t id, char* &result, char* &lresult, const char* pattern) {
     // out of range ?
     if ((id>=MAX_OPENDIRS) || !dirFindFirst[id]) {
         LOG(LOG_DOSMISC,LOG_ERROR)("DIRCACHE: FindFirst/Next failure : ID out of range: %04X",id);
         return false;
     }
+    // The search of an exact name holds one entry (see FindFirst) and has nothing more for that
+    // name. Any other pattern goes on through the directory.
+    CFileInfo* search = dirFindFirst[id];
+    if (search->orgname[0] && strcmp(search->orgname+strlen(search->orgname)+1,pattern)) WidenSearch(id);
     if (!SetResult(dirFindFirst[id], result, lresult, dirFindFirst[id]->nextEntry)) {
         // free slot
         DeleteFileInfo(dirFindFirst[id]); dirFindFirst[id] = nullptr;
@@ -1287,6 +1471,17 @@ void DOS_Drive_Cache::SearchesRenamed(const char* from, const char* to) {
         if (!dirFindFirst[i] || dir.state==SearchDir::REMOVED || !search_in(dir.path,from,len)) continue;
         dir.path.replace(0,len,to);
         dir.state = SearchDir::RENAMED;
+    }
+}
+
+// A search of an exact name in dir or below it reads its directory by the path FindFirst was
+// given, which a rename of dir takes away: once the rename went through, it is widened by the
+// path SearchesRenamed left it with.
+void DOS_Drive_Cache::WidenSearchesIn(const char* dir) {
+    const size_t len = strlen(dir);
+    for (uint16_t i=0; i<MAX_OPENDIRS; i++) {
+        if (dirFindFirst[i] && dirFindFirst[i]->orgname[0] && dirFindFirstDir[i].state==SearchDir::RENAMED
+            && search_in(dirFindFirstDir[i].path,dir,len)) WidenSearch(i);
     }
 }
 

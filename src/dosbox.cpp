@@ -1291,6 +1291,8 @@ void DOSBOX_RealInit() {
     else if (mtype == "svga_s3trio64v+"){svgaCard = SVGA_S3Trio; s3Card = S3_Trio64V; }
     else if (mtype == "svga_s3virge")  { svgaCard = SVGA_S3Trio; s3Card = S3_ViRGE; }
     else if (mtype == "svga_s3virgevx"){ svgaCard = SVGA_S3Trio; s3Card = S3_ViRGEVX; }
+    else if (mtype == "svga_s3virgedx"){ svgaCard = SVGA_S3Trio; s3Card = S3_ViRGEDX; }
+    else if (mtype == "svga_s3virgegx"){ svgaCard = SVGA_S3Trio; s3Card = S3_ViRGEGX; }
     else if (mtype == "vesa_nolfb")    { svgaCard = SVGA_S3Trio; s3Card = S3_Trio32; int10.vesa_nolfb = true;}
     else if (mtype == "vesa_oldvbe")   { svgaCard = SVGA_S3Trio; s3Card = S3_Trio32; int10.vesa_oldvbe = true;}
     else if (mtype == "vesa_oldvbe10") { svgaCard = SVGA_S3Trio; s3Card = S3_Trio32; int10.vesa_oldvbe = true; int10.vesa_oldvbe10 = true;}
@@ -1574,7 +1576,7 @@ void DOSBOX_SetupConfigSections(void) {
         "svga_s3vision964", "svga_s3vision968",
         "svga_s3trio32",
         "svga_s3trio64", "svga_s3trio64v+",
-        "svga_s3virge", "svga_s3virgevx",
+        "svga_s3virge", "svga_s3virgevx", "svga_s3virgedx", "svga_s3virgegx",
         "svga_et3000", "svga_et4000",
         "svga_paradise",
         "vesa_nolfb", "vesa_oldvbe", "vesa_oldvbe10", "vesa_vbe3",
@@ -3954,7 +3956,7 @@ void DOSBOX_SetupConfigSections(void) {
             Pbool->Set_help(
                 "Prefer Bluetooth HFP (Hands-Free Profile) microphone mode.\n"
                 "This allows using the microphone of a BT headset but reduces\n"
-                "audio quality (typically 8kHz–16kHz telephone quality).\n"
+                "audio quality (typically 8kHz-16kHz telephone quality).\n"
                 "When disabled, higher-quality microphones are preferred."
             );
             Pbool->SetBasic(true);

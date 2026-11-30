@@ -167,6 +167,34 @@ extern char char_yes, char_no;
 
 DOS_Device* DOS_GetCONDevice(void);
 
+static bool drive_index_mounted(int drive) {
+	return drive >= 0 && drive < DOS_DRIVES && Drives[drive] != NULL;
+}
+
+/* The path as DOS_MakeName reads it: a name may be quoted, and the quotes come before the drive. */
+static const char *unquoted(const char *path) {
+	while (path && *path == '"') path++;
+	return path;
+}
+
+/* Whether the drive a path names is mounted, the current drive when it names none. A command
+ * whose path sits on a drive nothing is mounted on says so before its own path work, as MS-DOS
+ * does, instead of reporting the path it cannot reach. */
+static bool drive_mounted(const char *path) {
+	path = unquoted(path);
+	int drive = DOS_GetDefaultDrive();
+	if (path && path[0] != 0 && path[1] == ':') drive = toupper((unsigned char)path[0]) - 'A';
+	return drive_index_mounted(drive);
+}
+
+#if !defined(OSFREE)
+/* Whether a path names a drive at all, which REN's target does only when it is one. */
+static bool names_drive(const char *path) {
+	path = unquoted(path);
+	return path && path[0] != 0 && path[1] == ':';
+}
+#endif
+
 static int32_t lastsetcp = 0;
 bool CHCP_changed = false;
 
@@ -181,6 +209,26 @@ static void StripSpaces(char*&args) {
 static void StripSpaces(char*&args,char also) {
 	while(args && *args && (isspace(*reinterpret_cast<unsigned char*>(args)) || (*args == also)))
 		args++;
+}
+
+/* MS-DOS refuses a second word on MD, RD and DEL and does nothing: "Too many parameters - BAR"
+ * for MD FOO BAR, on 6.22 and 7.10 alike, long file names on or off. A name in quotes, the
+ * emulator's own way to pass one with a space, stays one word. Returns the second word, cut at
+ * its end, or NULL. */
+static char* SecondWord(char* args) {
+	bool quoted = false;
+	for (char* p = args; *p; p++) {
+		if (*p == '"') quoted = !quoted;
+		else if (*p == ' ' && !quoted) {
+			while (*p == ' ') p++;
+			if (!*p) return NULL;
+			char* end = p;
+			while (*end && *end != ' ') end++;
+			*end = 0;
+			return p;
+		}
+	}
+	return NULL;
 }
 
 static char* ExpandDot(char*args, char* buffer , size_t bufsize, bool expand) {
@@ -567,6 +615,12 @@ void DOS_Shell::CMD_DELETE(char* args) {
 
     StripSpaces(args);
     args = trim(args);
+    if(char* word = SecondWord(args)) {
+        WriteOut(MSG_Get("SHELL_TOO_MANY_PARAMETERS"), word);
+        return;
+    }
+
+    if (!drive_mounted(args)) { WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE")); return; }
 
     /* Command uses dta so set it to our internal dta */
     //DOS_DTA dta(dos.dta());
@@ -898,22 +952,39 @@ void DOS_Shell::CMD_DELTREE(char * args) {
 		WriteOut(MSG_Get("SHELL_MISSING_PARAMETER"));
 		return;
 	}
-
-	if (uselfn&&strchr(args, '*')) {
-		char * find_last;
-		find_last=strrchr_dbcs(args,'\\');
-		if (find_last==NULL) find_last=args;
-		else find_last++;
-		if (strlen(find_last)>0&&args[strlen(args)-1]=='*'&&strchr(find_last, '.')==NULL) strcat(args, ".*");
-	}
-	char buffer[CROSS_LEN];
-	args = ExpandDot(args,buffer, CROSS_LEN, true);
+	/* MS-DOS deletes every path the line names, one after another: `DELTREE A B` deletes A and
+	 * then B, measured on 6.22 and 7.10. A name DOS holds with a space is one word only in
+	 * quotes, the emulator's own way to pass it. */
 	StripSpaces(args);
+	std::string line(args);
 	RealPt save_dta=dos.dta();
 	dos.dta(dos.tables.tempdta);
 	DOS_DTA dta(dos.dta());
 	tdirs.clear();
-	tdirs.emplace_back(std::string(args));
+	while (*args) {
+		StripSpaces(args);
+		if (!*args) break;
+		char * word=args;
+		if (*word=='"') {
+			char * close=strchr(word+1,'"');
+			if (close==NULL) { word++; args+=strlen(args); }
+			else { *close=0; word++; args=close+1; }
+		} else {
+			char * space=strchr(word,' ');
+			if (space) { *space=0; args=space+1; }
+			else args+=strlen(args);
+		}
+		if (uselfn&&strchr(word, '*')) {
+			char * find_last=strrchr_dbcs(word,'\\');
+			if (find_last==NULL) find_last=word;
+			else find_last++;
+			if (strlen(find_last)>0&&word[strlen(word)-1]=='*'&&strchr(find_last, '.')==NULL) strcat(word, ".*");
+		}
+		char buffer[CROSS_LEN];
+		char * name=ExpandDot(word,buffer, CROSS_LEN, true);
+		StripSpaces(name);
+		if (*name) tdirs.emplace_back(std::string(name));
+	}
 	bool first=true, found=false;
     ctrlbrk=false;
     inshell=true;
@@ -924,7 +995,7 @@ void DOS_Shell::CMD_DELTREE(char * args) {
 		tdirs.erase(tdirs.begin());
 	}
     inshell=true;
-	if (!found) WriteOut(MSG_Get("SHELL_CMD_FILE_NOT_FOUND"),args);
+	if (!found) WriteOut(MSG_Get("SHELL_CMD_FILE_NOT_FOUND"),line.c_str());
 	dos.dta(save_dta);
 }
 #endif
@@ -1058,7 +1129,7 @@ void DOS_Shell::CMD_TREE(char * args) {
     if (strlen(args)>1&&args[1]==':') {
         char c[]=" _:";
         c[1]=toupper(args[0]);
-        if (!Drives[c[1]-'A']) {
+        if (c[1]<'A'||c[1]>'Z'||!Drives[c[1]-'A']) {
             WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE"));
             return;
         }
@@ -1067,6 +1138,11 @@ void DOS_Shell::CMD_TREE(char * args) {
         tree=false;
         WriteOut("%c:%s\n", c[1], *args?args+2:".");
     } else {
+        if (!Drives[DOS_GetDefaultDrive()]) {
+            WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE"));
+            dos.dta(save_dta);
+            return;
+        }
         tree=true;
         CMD_VOL(empty_string);
         tree=false;
@@ -1161,6 +1237,7 @@ void DOS_Shell::CMD_RENAME(char * args){
 	char * arg2=StripArg(args);
 	StripSpaces(args);
 	if (*args) {SyntaxError();return;}
+	if (!drive_mounted(arg1) || (names_drive(arg2) && !drive_mounted(arg2))) { WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE")); return; }
 	char* slash = strrchr_dbcs(arg1,'\\');
 	uint32_t size,hsize;uint16_t date;uint16_t time;uint8_t attr;
 	char name[DOS_NAMELENGTH_ASCII], lname[LFN_NAMELENGTH+1], tname1[LFN_NAMELENGTH+1], tname2[LFN_NAMELENGTH+1], text1[LFN_NAMELENGTH+1], text2[LFN_NAMELENGTH+1], tfull[CROSS_LEN+2];
@@ -1454,6 +1531,10 @@ void DOS_Shell::CMD_CHDIR(char* args) {
 
     if(!*args) {
         // Display the current directory of the active drive
+        if(!Drives[drive - 'A']) {
+            WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE"));
+            return;
+        }
         DOS_GetCurrentDir(0, dir, true);
         WriteOut("%c:\\", drive);
         WriteOut_NoParsing(dir, true);
@@ -1464,9 +1545,18 @@ void DOS_Shell::CMD_CHDIR(char* args) {
         uint8_t targetdrive = (args[0] | 0x20) - 'a' + 1;
         unsigned char targetdisplay = *reinterpret_cast<unsigned char*>(&args[0]);
 
+        /* A letter below 'a' halves to 0, and DOS_GetCurrentDir(0) means the current drive: the
+         * answer would name a drive the line does not. */
+        if (targetdrive == 0) {
+            WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE"));
+            return;
+        }
         if(!DOS_GetCurrentDir(targetdrive, dir, true)) {
             if(drive == 'Z') {
                 WriteOut(MSG_Get("SHELL_EXECUTE_DRIVE_NOT_FOUND"), toupper(targetdisplay));
+            }
+            else if (!drive_index_mounted(targetdrive - 1)) {
+                WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE"));
             }
             else {
                 WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));
@@ -1481,6 +1571,14 @@ void DOS_Shell::CMD_CHDIR(char* args) {
             WriteOut(MSG_Get("SHELL_CMD_CHDIR_HINT"), toupper(targetdisplay));
     }
     else {
+        if (!drive_mounted(args)) {
+            if (drive == 'Z') {
+                WriteOut(MSG_Get("SHELL_CMD_CHDIR_HINT_3"));
+                return;
+            }
+            WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE"));
+            return;
+        }
         // Try to change directory using the raw input (e.g., "sed") first
         bool cddone = DOS_ChangeDir(args);
 
@@ -1539,6 +1637,11 @@ void DOS_Shell::CMD_MKDIR(char * args) {
 		WriteOut(MSG_Get("SHELL_MISSING_PARAMETER"));
 		return;
 	}
+	if (char* word = SecondWord(args)) {
+		WriteOut(MSG_Get("SHELL_TOO_MANY_PARAMETERS"), word);
+		return;
+	}
+	if (!drive_mounted(args)) { WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE")); return; }
 	if (!DOS_MakeDir(args)) {
 		WriteOut(MSG_Get(dos.errorcode==DOSERR_ACCESS_DENIED?"SHELL_CMD_MKDIR_EXIST":"SHELL_CMD_MKDIR_ERROR"),args);
 	}
@@ -1561,6 +1664,11 @@ void DOS_Shell::CMD_RMDIR(char * args) {
 		WriteOut(MSG_Get("SHELL_MISSING_PARAMETER"));
 		return;
 	}
+	if (char* word = SecondWord(args)) {
+		WriteOut(MSG_Get("SHELL_TOO_MANY_PARAMETERS"), word);
+		return;
+	}
+	if (!drive_mounted(args)) { WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE")); return; }
 	if (!DOS_RemoveDir(args)) {
 		WriteOut(MSG_Get("SHELL_CMD_RMDIR_ERROR"),args);
 	}
@@ -2072,6 +2180,7 @@ void DOS_Shell::CMD_DIR(char * args) {
 
 	char buffer[CROSS_LEN];
 	args = trim(args);
+	if (!drive_mounted(args)) { WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE")); return; }
 	size_t argLen = strlen(args);
 	if (argLen == 0) {
 		strcpy(args,"*.*"); //no arguments.
@@ -2494,7 +2603,21 @@ void DOS_Shell::CMD_COPY(char * args) {
 		sources.pop_back();
 	}
 	//If no target => default target with concat flag true to detect a+b+c
+	bool target_named = target.filename.size() != 0;
 	if(target.filename.size() == 0) target = copysource(defaulttarget,true);
+	/* A path on a drive nothing is mounted on is refused before any copying, as MS-DOS does.
+	 * A concatenation with no target writes to its first source, so the "." is never read. */
+	bool mounted = true, target_is_current_dir = target_named;
+	for (size_t i = 0; i < sources.size(); i++)
+		if (!drive_mounted(sources[i].filename.c_str())) mounted = false;
+	/* With no target, a copy whose first source opens a concatenation writes to that source
+	 * and never reads the ".", which any other copy writes through. */
+	if (!target_named && !sources[0].concat) target_is_current_dir = true;
+	if (!mounted || (target_is_current_dir && !drive_mounted(target.filename.c_str()))) {
+		WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE"));
+		dos.dta(save_dta);
+		return;
+	}
 
 	copysource oldsource;
 	copysource source;
@@ -3097,6 +3220,7 @@ void DOS_Shell::CMD_TYPE(char * args) {
 	uint8_t page=outcon?real_readb(BIOSMEM_SEG,BIOSMEM_CURRENT_PAGE):0;
 nextfile:
 	word=StripArg(args);
+	if (!drive_mounted(word)) { WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE")); return; }
 	if (!DOS_OpenFile(word,0,&handle)) {
 		WriteOut(MSG_Get(dos.errorcode==DOSERR_ACCESS_DENIED?"SHELL_CMD_FILE_ACCESS_DENIED":(dos.errorcode==DOSERR_PATH_NOT_FOUND?"SHELL_ILLEGAL_PATH":"SHELL_CMD_FILE_NOT_FOUND")),word);
 		return;
@@ -3575,15 +3699,19 @@ void DOS_Shell::CMD_LOADHIGH(char *args){
 }
 #endif
 
-bool get_param(char *&args, char *&rem, char *&temp, char &wait_char, int &wait_sec)
+bool get_param(char*& args, char*& rem, char*& temp, char& wait_char, int& wait_sec, bool& optC, bool& optT)
 {
-	const char *last = strchr(args, 0);
-	StripSpaces(args);
-	temp = ScanCMDRemain(args);
-	const bool optC = temp && tolower(temp[1]) == 'c';
-	const bool optT = temp && tolower(temp[1]) == 't';
-	if (temp && *temp && !optC && !optT)
-		return false;
+    const char* last = strchr(args, 0);
+    StripSpaces(args);
+    temp = ScanCMDRemain(args);
+    optC = temp && tolower(temp[1]) == 'c';
+    optT = temp && tolower(temp[1]) == 't';
+    if(temp && *temp && !optC && !optT) {
+        char opt = (char)tolower(temp[1]);
+        if(opt != 'n' && opt != 's' && opt != 'b' && opt != 'm')
+            return true; // Invalid option, return true to indicate an error
+        return false;
+    }
 	if (temp) {
 		if (args == temp)
 			args = strchr(temp, 0) + 1;
@@ -3592,46 +3720,89 @@ bool get_param(char *&args, char *&rem, char *&temp, char &wait_char, int &wait_
 			temp++;
 	}
 	if (optC) {
-		rem = temp;
+        rem = temp;
 	} else if (optT) {
-		if (temp && *temp && *(temp + 1) == ',') {
-			wait_char = *temp;
-			wait_sec = atoi(temp + 2);
-		} else
-			wait_sec = 0;
+        if(!temp || !*temp || *(temp + 1) != ',' || !temp[2]) {
+            wait_sec = -1;
+            return false;
+        }
+
+        char* sec = temp + 2;
+        if(!isdigit((unsigned char)*sec)) {
+            wait_sec = -1;
+            return false;
+        }
+
+        wait_sec = *sec++ - '0';
+
+        if(isdigit((unsigned char)*sec))
+            wait_sec = wait_sec * 10 + (*sec++ - '0'); // Genuine MS-DOS accepts only two digits
+
+        wait_char = *temp;
+        args = sec;
 	}
 	if (args > last)
 		args = NULL;
 	if (args) args = trim(args);
-	return true;
+	return false;
 }
 
 #if !defined(OSFREE)
+extern bool INT28_AllowOnce;
 void DOS_Shell::CMD_CHOICE(char * args){
 	HELP("CHOICE");
 	static char defchoice[3] = {MSG_Get("INT21_6523_YESNO_CHARS")[0],MSG_Get("INT21_6523_YESNO_CHARS")[1],0};
 	//char *rem1 = NULL, *rem2 = NULL; /* unused */
 	char *rem = NULL, *temp = NULL, waitchar = 0, *ptr;
-	int waitsec = 0;
+	int waitsec = -1;
 	//bool optC = false, optT = false; /* unused */
 	bool optN = ScanCMDBool(args,"N");
 	bool optS = ScanCMDBool(args,"S"); //Case-sensitive matching
-	// ignore /b and /m switches for compatibility
+    bool optC = false;
+    bool optT = false;
+    // ignore /b and /m switches for compatibility
 	ScanCMDBool(args,"B");
 	ScanCMDBool(args,"M"); // Text
-	ScanCMDBool(args,"T"); //Default Choice after timeout
+	//ScanCMDBool(args,"T"); //Default Choice after timeout
 
 	while (args && *trim(args) == '/') {
-		if (!get_param(args, rem, temp, waitchar, waitsec)) {
-			WriteOut(MSG_Get("SHELL_ILLEGAL_SWITCH"), temp);
-			return;
-		}
+        if(get_param(args, rem, temp, waitchar, waitsec, optC, optT)) {
+            WriteOut(MSG_Get("SHELL_CMD_CHOICE_SYNTAX_ERROR"));
+            dos.return_code = 255;
+            return;
+        }
 	}
-	if (!rem || !*rem) rem = defchoice; /* No choices specified use (national) YN */
-	ptr = rem;
+    if(optT) {
+        if(waitsec < 0) {
+            WriteOut(MSG_Get("SHELL_CMD_CHOICE_TIMEOUT_ERROR"));
+            dos.return_code = 255;
+            return;
+        }
+    }
+
+    if(!rem || !*rem) {
+        if(optC) {
+            WriteOut(MSG_Get("SHELL_CMD_CHOICE_SWITCH_ERROR"));
+            dos.return_code = 255;
+            return;
+        }
+        else rem = defchoice; /* No choices specified use (national) YN */
+    }
+    ptr = rem;
 	uint8_t c;
 	if(!optS) while ((c = (uint8_t)(*ptr))) *ptr++ = (char)toupper(c); /* When in no case-sensitive mode. make everything upcase */
-	if(args && *args ) {
+
+    /* Validate the default choice specified by /T. */
+    if(waitsec >= 0 && waitchar) {
+        char checkchar = optS ? waitchar : (char)toupper((unsigned char)waitchar);
+        if(!strchr(rem, checkchar)) {
+            WriteOut(MSG_Get("SHELL_CMD_CHOICE_DEFAULT_ERROR"));
+            dos.return_code = 255;
+            return;
+        }
+    }
+
+    if(args && *args ) {
 		StripSpaces(args);
 		size_t argslen = strlen(args);
 		if(argslen>1 && args[0] == '"' && args[argslen-1] =='"') {
@@ -3642,7 +3813,7 @@ void DOS_Shell::CMD_CHOICE(char * args){
 	}
 	/* Show question prompt of the form [a,b]? where a b are the choice values */
 	if (!optN) {
-		if(args && *args) WriteOut(" ");
+        //if(args && *args) WriteOut(" "); /* Genuine MS-DOS does not put a space between the question and the choices */
 		WriteOut("[");
 		size_t len = strlen(rem);
 		for(size_t t = 1; t < len; t++) {
@@ -3651,22 +3822,52 @@ void DOS_Shell::CMD_CHOICE(char * args){
 		WriteOut("%c]?",rem[len-1]);
 	}
 
-	// TO-DO: Find out how real DOS handles /T option for making a choice after delay; use AUTOTYPE for now
-	std::vector<std::string> sequence;
-	bool in_char = optS ? (strchr(rem, waitchar) != nullptr) : (strchr(rem, toupper(waitchar)) || strchr(rem, tolower(waitchar)));
-	if (waitchar && *rem && in_char && waitsec > 0) {
-		sequence.emplace_back(std::string(1, optS?waitchar:tolower(waitchar)));
-		MAPPER_AutoType(sequence, waitsec * 1000, 500, true);
-	}
-	uint16_t n=1;
-	do {
-		dotype = true;
+	// TO-DO: Find out how real DOS handles /T option for making a choice after delay
+    bool in_char = waitchar && *rem &&
+        (optS ? (strchr(rem, waitchar) != nullptr) :
+            (strchr(rem, toupper(waitchar)) != nullptr ||
+                strchr(rem, tolower(waitchar)) != nullptr));
+
+    uint32_t start_ticks = GetTicks();
+    uint32_t timeout_ms = (uint32_t)waitsec * 1000u;
+    uint32_t handle = RealHandle(STDIN);
+    bool stdin_con = (handle < DOS_FILES && Files[handle] &&
+        Files[handle]->IsName("CON"));
+    bool timed_choice = stdin_con && in_char && waitsec >= 0;
+
+    static const bool idle_enabled =
+        ((Section_prop*)control->GetSection("dos"))->Get_bool("dos idle api");
+
+    uint16_t n=1;
+	while(true) {
+        if(timed_choice &&
+            (uint32_t)(GetTicks() - start_ticks) >= timeout_ms) {
+            c = (uint8_t)(optS ? waitchar : toupper(waitchar));
+            ptr = strchr(rem, c); // Time out, use choice of /T option
+            break;
+        }
+
+        if(timed_choice && !DOS_GetSTDINStatus()) { // Poll standard input for available input while waiting for the timeout.
+            if(CheckBreak(this)) {
+                dos.return_code = 0;
+                return;
+            }
+
+            if(idle_enabled) {
+                INT28_AllowOnce = true;
+                CALLBACK_RunRealInt(0x28);
+            }
+            SDL_Delay(1);
+            continue;
+        }
+        n = 1;
 		DOS_ReadFile (STDIN,&c,&n);
-		dotype = false;
 		if (n==0) {dos.return_code=255;return;}
 		if (CheckBreak(this) || c==3) {dos.return_code=0;return;}
-	} while (!c || !(ptr = strchr(rem,(optS?c:toupper(c)))));
-	c = optS?c:(uint8_t)toupper(c);
+        if(!optS) c = (uint8_t)toupper(c);
+        ptr = strchr(rem, c);
+        if(ptr) break;
+	}
 	DOS_WriteFile (STDOUT,&c, &n);
 	c = '\r'; DOS_WriteFile (STDOUT,&c, &n);
 	c = '\n'; DOS_WriteFile (STDOUT,&c, &n);
@@ -3807,6 +4008,10 @@ void DOS_Shell::CMD_ATTRIB(char *args){
 	char buffer[CROSS_LEN];
 	args = ExpandDot(sfull,buffer, CROSS_LEN, false);
 	StripSpaces(args);
+	if (!drive_mounted(args)) {
+		WriteOut(MSG_Get("SHELL_ILLEGAL_PATH_NAME"), args);
+		return;
+	}
 	RealPt save_dta=dos.dta();
 	dos.dta(dos.tables.tempdta);
 	DOS_DTA dta(dos.dta());
@@ -3949,7 +4154,7 @@ void DOS_Shell::CMD_VOL(char *args){
 			if(!strcasecmp(args,":")) return;
 			int drive2; drive2= toupper(*reinterpret_cast<unsigned char*>(&args[0]));
 			char * c; c = strchr(args,':'); *c = '\0';
-			if (Drives[drive2-'A']) drive = drive2 - 'A';
+			if (drive2 >= 'A' && drive2 <= 'Z' && Drives[drive2-'A']) drive = drive2 - 'A';
 			else {
 				WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE"));
 				return;
@@ -3959,6 +4164,10 @@ void DOS_Shell::CMD_VOL(char *args){
 			WriteOut(MSG_Get("SHELL_SYNTAXERROR"));
 			return;
 		}
+	}
+	if (drive >= DOS_DRIVES || !Drives[drive]) {
+		WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE"));
+		return;
 	}
 	char const* bufin = Drives[drive]->GetLabel();
     if (tree)
@@ -4008,6 +4217,7 @@ void DOS_Shell::CMD_TRUENAME(char * args) {
 	}
 	char *name = StripArg(args), fullname[DOS_PATHLENGTH];
 	uint8_t drive;
+	if (!drive_mounted(name)) { WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE")); return; }
 	if (DOS_MakeName(name, fullname, &drive)) {
         if (optH) {
            if (!strncmp(Drives[drive]->GetInfo(),"local ",6) || !strncmp(Drives[drive]->GetInfo(),"CDRom ",6)) {

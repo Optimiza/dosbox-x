@@ -57,6 +57,9 @@ bool enable_a20_on_windows_init = false;
 #endif
 
 static Bitu call_int2f,call_int2a;
+static Bitu call_int0 = 0;
+static RealPt dos7_primary_shell_name = 0;
+static RealPt dos7_primary_shell_command_tail = 0;
 
 static std::list<MultiplexHandler*> Multiplex;
 typedef std::list<MultiplexHandler*>::iterator Multiplex_it;
@@ -294,7 +297,7 @@ static Bitu INT2A_Handler(void) {
 }
 
 extern std::string strPasteBuffer;
-extern bool i4dos, shellrun, clipboard_dosapi, swapad;
+extern bool clipboard_dosapi, swapad;
 extern RealPt DOS_DriveDataListHead;       // INT 2Fh AX=0803h DRIVER.SYS drive data table list
 extern uint16_t seg_win_startup_info;
 void PasteClipboard(bool bPressed);
@@ -455,24 +458,13 @@ static bool DOS_MultiplexFunctions(void) {
         reg_ax=0;
         return true;
     case 0x1611:    /* Get shell parameters */
-		{
-			if (dos.version.major < 7) return false;
-			std::string psp_name;
-			DOS_MCB psp_mcb(dos.psp()-1);
-			psp_name = psp_mcb.GetFileName();
-			if (psp_name == "DOSSETUP" || psp_name == "KRNL386") {
-				/* Hack for Windows 98 SETUP.EXE (Wengier) */
-				return false;
-			}
-			strcpy(name,i4dos&&!shellrun?"4DOS.COM":"COMMAND.COM");
-			MEM_BlockWrite(SegPhys(ds)+reg_dx,name,(Bitu)(strlen(name)+1));
-			strcpy(name+1,"/P /D /K AUTOEXEC");
-			name[0]=(char)strlen(name+1);
-			MEM_BlockWrite(SegPhys(ds)+reg_si,name,(Bitu)(strlen(name+1)+2));
-			reg_ax=0;
-			reg_bx=0;
-			return true;
-		}
+        if (dos.version.major < 7) return false;
+        SegSet16(ds, RealSeg(dos7_primary_shell_name));
+        reg_ax = 0;
+        reg_bx = 0;
+        reg_dx = RealOff(dos7_primary_shell_name);
+        reg_si = RealOff(dos7_primary_shell_command_tail);
+        return true;
     case 0x1612:
 		if (dos.version.major < 7) return false;
         reg_ax=0;
@@ -958,7 +950,50 @@ static bool DOS_MultiplexFunctions(void) {
 	return false;
 }
 
+/* MS-DOS's handler for a divide error writes its message on the console and ends the program.
+ * CON is written directly, the way the shell writes its own messages, so that neither a
+ * program's redirection nor its open-file table can keep the line out; MS-DOS 6.22 keeps it out
+ * of a "> file" redirection too. */
+static Bitu INT0_Handler(void) {
+	int WriteOut_NoParsing_Internal(const char * format, bool dbcs, bool direct_con);
+	extern char appname[], appargs[];
+	extern bool dos_program_running;
+
+	const uint16_t pspseg = dos.psp();
+	WriteOut_NoParsing_Internal("Divide overflow\r\n", false, true);
+	DOS_Terminate(pspseg, false, 0);
+	/* DOS_Terminate leaves a process that is its own parent, as the shell's PSP is: there is no
+	 * parent to go back to, and the IRET that follows runs the dividing instruction again. */
+	if (dos.psp() == pspseg) return CBRET_NONE;
+	dos_program_running = false;
+	*appname = 0;
+	*appargs = 0;
+	return CBRET_NONE;
+}
+
 void DOS_SetupMisc(void) {
+	/* A divide error reaches a real-mode guest as INT 00h. Left at the BIOS callback stub it
+	 * only logs and IRETs, and an IRET after a fault runs the instruction that faulted again,
+	 * so the program never ends. A DOS started again after a teardown that was skipped keeps the
+	 * slot it already owns. */
+	if (!call_int0) {
+		call_int0=CALLBACK_Allocate();
+		CALLBACK_Setup(call_int0,&INT0_Handler,CB_IRET,"DOS Int 0 divide error");
+	}
+	RealSetVec(0x00,CALLBACK_RealPointer(call_int0));
+	const auto shell_segment = DOS_GetMemory(3, "MS-DOS 7 shell parameters");
+	dos7_primary_shell_name = RealMake(shell_segment, 0);
+	dos7_primary_shell_command_tail = RealMake(shell_segment, 0x10);
+	static constexpr char primary_shell_name[] = "COMMAND.COM";
+	static constexpr char primary_shell_command_tail[] = "/P /D /K AUTOEXEC";
+	MEM_BlockWrite(Real2Phys(dos7_primary_shell_name), primary_shell_name, sizeof(primary_shell_name));
+	mem_writeb(Real2Phys(dos7_primary_shell_command_tail), sizeof(primary_shell_command_tail) - 1);
+	MEM_BlockWrite(
+        Real2Phys(dos7_primary_shell_command_tail) + 1,
+        primary_shell_command_tail,
+        sizeof(primary_shell_command_tail)
+    );
+
 	/* Setup the dos multiplex interrupt */
 	call_int2f=CALLBACK_Allocate();
 	CALLBACK_Setup(call_int2f,&INT2F_Handler,CB_IRET,"DOS Int 2f");
@@ -975,6 +1010,14 @@ void DOS_SetupMisc(void) {
 void CALLBACK_DeAllocate(Bitu in);
 
 void DOS_UninstallMisc(void) {
+	/* vector 00h goes back to the BIOS stub even for LOADLIN, whose kernel must not be reached
+	 * through a divide error while it is disabled */
+	if (call_int0) {
+		extern Bitu call_default;
+		RealSetVec(0x00,CALLBACK_RealPointer(call_default));
+		CALLBACK_DeAllocate(call_int0);
+		call_int0=0;
+	}
     if (RunningProgram == "LOADLIN") return;
 	/* these vectors shouldn't exist when booting a guest OS */
 	if (call_int2d) {

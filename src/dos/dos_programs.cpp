@@ -562,6 +562,14 @@ void MenuMountDrive(char drive, const char drive2[DOS_PATHLENGTH]) {
 #endif
 
 std::string newstr="";
+
+/* A word holding a space was quoted; DOS_MakeName packs an unquoted name's spaces
+ * (DOS_PathPackName's rule), so the quotes are put back before the call. */
+static std::string DOS_QuotedWord(const std::string& word) {
+	if (word.empty() || word[0]=='"' || word.find(' ')==std::string::npos) return word;
+	return "\"" + word + "\"";
+}
+
 std::string GetNewStr(const char *str) {
     newstr = str?std::string(str):"";
 #if defined(WIN32)
@@ -2010,6 +2018,12 @@ FILE * fopen_lock(const char * fname, const char * mode, bool &readonly) {
 #else
         retfile = fopen64(fname, fmode.c_str());
         if (retfile == NULL) {fmode.pop_back();readonly=true;goto next;} /* did you know fopen returns NULL if it cannot open the file? */
+
+        int fd = fileno(retfile);
+        int fdflags = fcntl(fd, F_GETFD);
+        if (fdflags >= 0)
+            fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC); /* Prevent the file lock from being retained by child processes across exec(). */
+        
         int lock = flock(fileno(retfile), LOCK_EX | LOCK_NB); /* did you know fileno() assumes retfile != NULL and you will segfault if that is wrong? */
         if (lock < 0) {
             fclose(retfile); /* don't leak file handles on failure to flock() */
@@ -2027,6 +2041,7 @@ next:
                 wchar_t* wmode = new wchar_t[size];
                 mbstowcs (wmode, fmode.c_str(), size);
                 retfile = _wfopen(host_name, wmode);
+                delete[] wmode;
             }
         }
 #endif
@@ -2077,7 +2092,7 @@ private:
 
         localDrive* ldp=nullptr;
 		bool readonly=wpcolon&&strlen(filename)>1&&filename[0]==':';
-        if (!DOS_MakeName(readonly?filename+1:filename,fullname,&drive)) return NULL;
+        if (!DOS_MakeName(DOS_QuotedWord(readonly?filename+1:filename).c_str(),fullname,&drive)) return NULL;
 
         try {
             ldp=dynamic_cast<localDrive*>(Drives[drive]);
@@ -2760,7 +2775,7 @@ public:
                             runImgmount("c -u");
                         }
                         drive = 'C';
-                        mount_string = "2 " + temp_line;
+                        mount_string = "2 \"" + temp_line + "\"";
                         runImgmount(mount_string.c_str()); // loadDiskImage() doesn't work well for hard disks
                     }
                     image_count++;
@@ -2851,7 +2866,7 @@ public:
                             runImgmount("c -u");
                         }
                         drive = 'C';
-                        std::string mount_string = "2 " + temp_line;
+                        std::string mount_string = "2 \"" + temp_line + "\"";
                         runImgmount(mount_string.c_str());
                     }
                 }
@@ -3625,7 +3640,10 @@ public:
         uint8_t drive;
         char fullname[DOS_PATHLENGTH];
         localDrive* ldp=nullptr;
-        if (!DOS_MakeName(temp_line.c_str(),fullname,&drive)) return;
+        if (!DOS_MakeName(DOS_QuotedWord(temp_line).c_str(),fullname,&drive)) {
+            WriteOut(MSG_Get("PROGRAM_LOADROM_CANT_OPEN"));
+            return;
+        }
 
         try {
             /* try to read ROM file into buffer */
@@ -3707,7 +3725,10 @@ public:
         uint8_t drive;
         char fullname[DOS_PATHLENGTH];
         localDrive* ldp = nullptr;
-        if (!DOS_MakeName(temp_line.c_str(), fullname, &drive)) return;
+        if (!DOS_MakeName(DOS_QuotedWord(temp_line).c_str(), fullname, &drive)) {
+            WriteOut(MSG_Get("PROGRAM_BIOSTEST_OPEN_ERROR"));
+            return;
+        }
 
         try {
             /* try to read ROM file into buffer */
@@ -4088,7 +4109,7 @@ restart_int:
 
             bool setdir=false;
             char dirCur[512], dirNew[512];
-            if (!dos_kernel_disabled&&getcwd(dirCur, 512)!=NULL&&(!strncmp(Drives[DOS_GetDefaultDrive()]->GetInfo(),"local ",6)||!strncmp(Drives[DOS_GetDefaultDrive()]->GetInfo(),"CDRom ",6))) {
+            if (!dos_kernel_disabled&&getcwd(dirCur, 512)!=NULL&&Drives[DOS_GetDefaultDrive()]&&(!strncmp(Drives[DOS_GetDefaultDrive()]->GetInfo(),"local ",6)||!strncmp(Drives[DOS_GetDefaultDrive()]->GetInfo(),"CDRom ",6))) {
                 Overlay_Drive *ddp = dynamic_cast<Overlay_Drive*>(Drives[DOS_GetDefaultDrive()]);
                 strcpy(dirNew, ddp!=NULL?ddp->getOverlaydir():Drives[DOS_GetDefaultDrive()]->GetBaseDir());
                 strcat(dirNew, Drives[DOS_GetDefaultDrive()]->curdir);
@@ -4297,7 +4318,7 @@ restart_int:
 
         bool setdir=false;
         char dirCur[512], dirNew[512];
-        if (!dos_kernel_disabled&&getcwd(dirCur, 512)!=NULL&&!strncmp(Drives[DOS_GetDefaultDrive()]->GetInfo(),"local directory", 15)) {
+        if (!dos_kernel_disabled&&getcwd(dirCur, 512)!=NULL&&Drives[DOS_GetDefaultDrive()]&&!strncmp(Drives[DOS_GetDefaultDrive()]->GetInfo(),"local directory", 15)) {
             Overlay_Drive *ddp = dynamic_cast<Overlay_Drive*>(Drives[DOS_GetDefaultDrive()]);
             strcpy(dirNew, ddp!=NULL?ddp->getOverlaydir():Drives[DOS_GetDefaultDrive()]->GetBaseDir());
             strcat(dirNew, Drives[DOS_GetDefaultDrive()]->curdir);
@@ -6510,7 +6531,7 @@ class IMGMOUNT : public Program {
 						if (res) {
 							temp_line = paths[0];
 							continue;
-						} else if ((!DOS_MakeName(tmp, fullname, &dummy) || strncmp(Drives[dummy]->GetInfo(), "local directory", 15)) && !qmount) {
+						} else if ((!DOS_MakeName(DOS_QuotedWord(tmp).c_str(), fullname, &dummy) || strncmp(Drives[dummy]->GetInfo(), "local directory", 15)) && !qmount) {
 							WriteOut(MSG_Get(usedef?"PROGRAM_IMGMOUNT_DEFAULT_NOT_FOUND":"PROGRAM_IMGMOUNT_NON_LOCAL_DRIVE"));
 							return false;
 						}
@@ -8320,6 +8341,11 @@ class LABEL : public Program
 				}
 			}
 
+			if (drive >= DOS_DRIVES || !Drives[drive]) {
+				WriteOut(MSG_Get("SHELL_ILLEGAL_DRIVE"));
+				return;
+			}
+
 			/* then the label. MS-DOS behavior is to treat the rest of the command line, spaces and all, as the label */
 			if (*raw != 0) {
 				label = raw;
@@ -9902,7 +9928,7 @@ public:
         }
         bool setdir=false;
         char winDirCur[512], winDirNew[512];
-        if (GetCurrentDirectory(512, winDirCur)&&(!strncmp(Drives[DOS_GetDefaultDrive()]->GetInfo(),"local ",6)||!strncmp(Drives[DOS_GetDefaultDrive()]->GetInfo(),"CDRom ",6))) {
+        if (GetCurrentDirectory(512, winDirCur)&&Drives[DOS_GetDefaultDrive()]&&(!strncmp(Drives[DOS_GetDefaultDrive()]->GetInfo(),"local ",6)||!strncmp(Drives[DOS_GetDefaultDrive()]->GetInfo(),"CDRom ",6))) {
             Overlay_Drive *ddp = dynamic_cast<Overlay_Drive*>(Drives[DOS_GetDefaultDrive()]);
             strcpy(winDirNew, ddp!=NULL?ddp->getOverlaydir():Drives[DOS_GetDefaultDrive()]->GetBaseDir());
             strcat(winDirNew, Drives[DOS_GetDefaultDrive()]->curdir);
@@ -10848,7 +10874,7 @@ void DOS_SetupPrograms(void) {
     MSG_Add("PROGRAM_LOADROM_BASIC_LOADED","BASIC ROM loaded.\n");
     MSG_Add("PROGRAM_BIOSTEST_HELP","Boots into a BIOS image for running CPU tester BIOS.\n\nBIOSTEST image_file\n");
     MSG_Add("PROGRAM_BIOSTEST_SPECIFY_FILE","Must specify BIOS file to load.\n");
-    MSG_Add("PROGRAM_BIOSTEST_OPEN_ERROR","Can't open a file");
+    MSG_Add("PROGRAM_BIOSTEST_OPEN_ERROR","Can't open a file\n");
     MSG_Add("PROGRAM_BIOSTEST_TOO_LARGE", "BIOS File too large");
     MSG_Add("VHD_ERROR_OPENING", "Could not open the specified VHD file.\n");
     MSG_Add("VHD_INVALID_DATA", "The specified VHD file is corrupt and cannot be opened.\n");

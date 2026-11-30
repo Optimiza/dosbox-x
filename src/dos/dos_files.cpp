@@ -42,6 +42,8 @@
 #include "ide.h"
 #include "bios_disk.h"
 #include "imagedisk_eltorito.h"
+#include "callback.h"
+#include "timer.h"
 
 #define DOS_FILESTART 4
 
@@ -57,6 +59,8 @@ extern bool log_fileio;
 extern bool enable_share_exe, enable_dbcs_tables;
 extern int dos_clipboard_device_access;
 extern const char *dos_clipboard_device_name;
+
+void DOS_AddDays(uint8_t days);
 
 #if defined(__APPLE__) && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED < 101200
 
@@ -191,6 +195,7 @@ Bitu DOS_FILES = 127;
 DOS_File ** Files = NULL;
 DOS_Drive * Drives[DOS_DRIVES] = {NULL};
 bool force_sfn = false;
+char * DBCS_upcase(char * str);
 int sdrive = 0;
 
 /* This is the LFN filefind handle that is currently being used, with normal values between
@@ -208,13 +213,14 @@ struct ActiveFindSnapshot {
     DOS_Drive * instance;
     uint16_t psp;
     bool dta_wildcards;
+    uint8_t spattern[11];   // the template the FindFirst wrote into the DTA
 };
 
 static std::map<uint64_t, ActiveFindSnapshot> active_dta_finds;
 // DOS keeps the whole state of a 4Eh search in the DTA, so a program may save those
 // bytes, run other searches through the same DTA and put them back, as a directory
-// walk or a DOS extender relaying its DTA does. A search with wildcards that another
-// FindFirst through its DTA replaced is kept; past this many, the one read least recently goes.
+// walk or a DOS extender relaying its DTA does. A search that another FindFirst through
+// its DTA replaced is kept; past this many, the one read least recently goes.
 static const size_t KEPT_SEARCHES_PER_DTA = 8;
 static std::map<uint64_t, std::deque<ActiveFindSnapshot>> kept_dta_finds;
 static std::map<uint8_t, ActiveFindSnapshot> active_lfn_finds;
@@ -256,6 +262,16 @@ static void CloseFindSnapshotsForPSP(std::map<Key, ActiveFindSnapshot> & finds, 
 void DOS_CloseFindSnapshotsForPSP(uint16_t psp) {
     CloseFindSnapshotsForPSP(active_dta_finds, psp);
     CloseFindSnapshotsForPSP(active_lfn_finds, psp);
+    for (auto kept = kept_dta_finds.begin(); kept != kept_dta_finds.end(); ) {
+        auto & searches = kept->second;
+        searches.erase(std::remove_if(searches.begin(), searches.end(), [&](const ActiveFindSnapshot & snapshot) {
+            if (snapshot.psp != psp || snapshot.dta_wildcards) return false;
+            ReleaseFindSnapshot(snapshot);
+            return true;
+        }), searches.end());
+        if (searches.empty()) kept = kept_dta_finds.erase(kept);
+        else ++kept;
+    }
 }
 
 static void ReplaceCurrentFindSnapshot() {
@@ -267,16 +283,12 @@ static void ReplaceCurrentFindSnapshot() {
     auto found = active_dta_finds.find(key);
     if (found == active_dta_finds.end())
         return;
-    if (found->second.dta_wildcards) {
-        auto & kept = kept_dta_finds[key];
-        if (kept.size() == KEPT_SEARCHES_PER_DTA) {
-            ReleaseFindSnapshot(kept.front());
-            kept.pop_front();
-        }
-        kept.push_back(found->second);
-    } else {
-        ReleaseFindSnapshot(found->second);
+    auto & kept = kept_dta_finds[key];
+    if (kept.size() == KEPT_SEARCHES_PER_DTA) {
+        ReleaseFindSnapshot(kept.front());
+        kept.pop_front();
     }
+    kept.push_back(found->second);
     active_dta_finds.erase(found);
 }
 
@@ -335,11 +347,44 @@ static void RememberCurrentFindSnapshot(uint8_t drive, DOS_DTA & dta, bool wildc
     if (!Drives[drive]->GetFindCacheID(dta, id, generation))
         return;
     const bool lfn = lfn_filefind_handle < LFN_FILEFIND_MAX;
-    const ActiveFindSnapshot snapshot = { drive, id, generation, Drives[drive], dos.psp(), wildcards && !lfn };
+    ActiveFindSnapshot snapshot = { drive, id, generation, Drives[drive], dos.psp(), wildcards && !lfn, {} };
+    uint8_t block[DOS_DTA::SEARCH_SIZE];
+    dta.GetBlock(block, sizeof(block));
+    memcpy(snapshot.spattern, block + 1, sizeof(snapshot.spattern));
     if (lfn)
         active_lfn_finds[static_cast<uint8_t>(lfn_filefind_handle)] = snapshot;
     else
         active_dta_finds[FindDtaKey()] = snapshot;
+}
+
+// Whether the template in the DTA of a 4Eh search is another than the one its FindFirst wrote:
+// a program put it there. Only a search the cache tracks is known.
+bool DOS_FindTemplateEdited(uint8_t drive, DOS_DTA & dta, const uint8_t * spattern) {
+    uint16_t id = MAX_OPENDIRS;
+    uint32_t generation = 0;
+    if (drive >= DOS_DRIVES || !Drives[drive] || !Drives[drive]->GetFindCacheID(dta, id, generation))
+        return false;
+    // The record of a search that was abandoned can outlive its slot: the cache empties its table
+    // when it is full, and a drive mounted again numbers its searches anew.
+    const auto names = [&](const ActiveFindSnapshot & snapshot) {
+        return snapshot.drive == drive && snapshot.instance == Drives[drive] &&
+               snapshot.id == id && snapshot.generation == generation;
+    };
+    // An FCB search comes back to the temporary DTA from the FCB, which holds a space where the
+    // template has a zero (DOS_FCB::SetSearch).
+    const bool from_fcb = dos.dta() == dos.tables.tempdta;
+    const auto edited = [&](const ActiveFindSnapshot & snapshot) {
+        for (size_t i = 0; i < sizeof(snapshot.spattern); i++)
+            if (snapshot.spattern[i] != spattern[i] && !(from_fcb && !snapshot.spattern[i] && spattern[i] == ' '))
+                return true;
+        return false;
+    };
+    for (const auto & active : active_dta_finds)
+        if (names(active.second)) return edited(active.second);
+    for (const auto & kept : kept_dta_finds)
+        for (const auto & snapshot : kept.second)
+            if (names(snapshot)) return edited(snapshot);
+    return false;
 }
 
 bool isDBCSCP(), isKanji1(uint8_t chr), shiftjis_lead_byte(int c);
@@ -373,6 +418,10 @@ void DOS_SetDefaultDrive(uint8_t drive) {
 	if (drive<DOS_DRIVES && ((drive<2) || Drives[drive])) {dos.current_drive = drive; DOS_SDA(DOS_SDA_SEG,DOS_SDA_OFS).SetDrive(drive);}
 }
 
+static bool DOS_PathPackName(char * name,bool quoted);
+static bool DOS_FCBNameSpaced(const char * fcb);
+static void DOS_PathSpacesLFN(char * name,const bool * soft);
+
 bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive) {
     if(!name || *name == 0 || *name == ' ' || *name == '\n' || *name == ':') {
 		/* Both \0 and space are separators and
@@ -380,10 +429,19 @@ bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive)
 		DOS_SetError(DOSERR_FILE_NOT_FOUND);
 		return false;
 	}
-	char names[LFN_NAMELENGTH];
+	/* Room for any path the loop below takes (DOS_PATHLENGTH), behind a drive and the quote a
+	 * long-name call puts around it */
+	char names[DOS_PATHLENGTH+3];
+	if (strlen(name)>=sizeof(names)) {
+		DOS_SetError(DOSERR_PATH_NOT_FOUND);
+		return false;
+	}
 	strcpy(names,name);
 	char * name_int = names;
-	if (strlen(names)==14 && name_int[1]==':' && name_int[2]!='\\' && name_int[9]==' ' && name_int[10]=='.') {
+	/* An FCB's name, D:NAME    .EXT, cut at its first space. With long file names off, or a space
+	 * inside the name or the extension, the name is read as any other below, so that space stays
+	 * (FCB A B     TXT is A B.TXT in DOS) */
+	if (uselfn && strlen(names)==14 && name_int[1]==':' && name_int[2]!='\\' && name_int[9]==' ' && name_int[10]=='.' && !DOS_FCBNameSpaced(name_int)) {
 		for (unsigned int i=0;i<strlen(names);i++)
 			if (i<10 && name_int[i]==32) {
 				name_int[i]='.';
@@ -416,6 +474,9 @@ bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive)
 
     char tempdir[DOS_PATHLENGTH] = {};
     char upname[DOS_PATHLENGTH] = {};
+    /* With long file names on, the spaces DOS_PathSpacesLFN keeps or drops: outside quotes, and any
+     * space of a call that reads short names */
+    bool soft[DOS_PATHLENGTH] = {}, tsoft[DOS_PATHLENGTH] = {};
     Bitu r,w, q=0;
 	/* First get the drive */
 	*drive = DOS_GetDefaultDrive();
@@ -438,10 +499,16 @@ bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive)
 		if (c=='/') c='\\';
 		else if (c=='"') {q++;continue;}
 		else if (uselfn&&!force_sfn) {
-			if (c==' ' && q/2*2 == q) continue;
+			if (c==' ' && q/2*2 == q) {
+				if (!w) continue;
+				soft[w]=true;
+			}
 		} else {
 			if ((c>='a') && (c<='z')) c-=32;
-			else if (c==' ') continue; /* should be separator */
+			/* With long file names off a space is part of a name, as in DOS, where 3Ch of
+			 * F OO.TXT makes that name; each name's padding is dropped below */
+			else if (c==' ' && !w) continue;
+			else if (c==' ' && uselfn) soft[w]=true;
 		}
 		upname[w++]=(char)c;
         if(((IS_PC98_ARCH && shiftjis_lead_byte(c)) || (isDBCSCP() && isKanji1(c))) && r < DOS_PATHLENGTH && name_int[r] != 0) {
@@ -450,7 +517,8 @@ bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive)
         }
 	}
 	while (r>0 && name_int[r-1]==' ') r--;
-	if (r>=DOS_PATHLENGTH) { DOS_SetError(DOSERR_PATH_NOT_FOUND);return false; }
+	/* w as well as r: a trailing space is kept in upname but trimmed from r */
+	if (r>=DOS_PATHLENGTH || w>=DOS_PATHLENGTH) { DOS_SetError(DOSERR_PATH_NOT_FOUND);return false; }
 	upname[w]=0;
 
 	/* Now parse the new file name to make the final filename */
@@ -474,6 +542,11 @@ bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive)
 		else if ((upname[r]=='\\') || (upname[r]==0)){
 			if (upname[r]==0) stop=true;
 			tempdir[w]=0;
+			if (!uselfn && !DOS_PathPackName(tempdir,q!=0)) {
+				DOS_SetError(stop ? DOSERR_FILE_NOT_FOUND : DOSERR_PATH_NOT_FOUND);
+				return false;
+			}
+			if (uselfn) DOS_PathSpacesLFN(tempdir,tsoft);
 			if (tempdir[0]==0) { w=0;r++;continue;}
 			if (strcmp(tempdir,".")==0) {
 				tempdir[0]=0;			
@@ -554,6 +627,7 @@ bool DOS_MakeName(char const * const name,char * const fullname,uint8_t * drive)
 			w=0;r++;
 			continue;
 		}
+		tsoft[w]=soft[r];
 		tempdir[w++]=upname[r++];
 	}
 	return true;	
@@ -808,7 +882,8 @@ bool DOS_Rename(char const * const oldname,char const * const newname) {
 	}
 	/*Test if target exists => no access */
 	if(Drives[drivenew]->GetFileAttr(fullnew,&attr)&&!(uselfn&&!force_sfn&&strcmp(fullold, fullnew)&&!strcasecmp(fullold, fullnew))) {
-		DOS_SetError(DOSERR_ACCESS_DENIED);
+		/* MS-DOS names a directory in the new name's place 16, and any other entry 5 */
+		DOS_SetError((attr & DOS_ATTR_DIRECTORY) ? DOSERR_REMOVE_CURRENT_DIRECTORY : DOSERR_ACCESS_DENIED);
 		return false;
 	}
 	// Target directory must exist
@@ -922,8 +997,338 @@ uint16_t DOS_FindFirstPathError(const char * search) {
 	return 0;
 }
 
+/* The length of a name or an extension cut to its field, its padding dropped; a double-byte
+ * character the field's end would split is left out whole */
+static size_t DOS_PathFieldLength(const char * s,const char * e,size_t width) {
+	const char * end=s;
+	while (end<e) {
+		const size_t n=(DOS_PathLeadByte((uint8_t)*end) && end+1<e) ? 2 : 1;
+		if ((size_t)(end-s)+n>width) break;
+		end+=n;
+	}
+	while (end>s && end[-1]==' ') end--;
+	return (size_t)(end-s);
+}
+
+/* One name of a path holding a space, long file names off, as DOS packs it into an entry: its
+ * leading spaces dropped, then cut to its eight and three characters with their padding dropped.
+ * "FOO     X.TXT" is FOO.TXT, "FOO.TX T" is FOO.TX, "FOO. TXT" is FOO. TX and "F OO.TXT" stays,
+ * the space being part of the name. A name that starts with a dot keeps none of its spaces, so
+ * ". " is the current directory. In a quoted path, the emulator's own way of passing a name with
+ * its spaces, a name too long for its fields is no name (false), where packing it would reach
+ * another file ("PROGRAM FILES" is not PROGRAM). No trail byte of a double-byte character is a
+ * space or a dot, so both are looked for byte by byte. */
+static bool DOS_PathPackName(char * name,bool quoted) {
+	if (!strchr(name,' ')) return true;
+	char * start=name+strspn(name," ");
+	char * w=name;
+	if (*start=='.') {
+		for (const char * r=start;*r;r++)
+			if (*r!=' ') *w++=*r;
+		*w=0;
+		return true;
+	}
+	char * end=start+strlen(start);
+	char * dot=strchr(start,'.');
+	/* a second dot stays for DOS_MakeName to refuse: "A.TXT B.TXT" is no name */
+	if (dot && strchr(dot+1,'.')) return true;
+	if (quoted && (DOS_PathFieldLength(start,dot ? dot : end,(size_t)-1)>8 || (dot && DOS_PathFieldLength(dot+1,end,(size_t)-1)>3)))
+		return false;
+	const size_t name_len=DOS_PathFieldLength(start,dot ? dot : end,8);
+	memmove(w,start,name_len);
+	w+=name_len;
+	if (dot) {
+		const size_t ext_len=DOS_PathFieldLength(dot+1,end,3);
+		*w++='.';
+		memmove(w,dot+1,ext_len);
+		w+=ext_len;
+	}
+	*w=0;
+	return true;
+}
+
+/* Whether an FCB's D:NAME    .EXT holds a space inside its name or anywhere before the end of its
+ * extension: a name DOS holds with that space (A B     TXT, FOO     . TX). */
+static bool DOS_FCBNameSpaced(const char * fcb) {
+	size_t name_len=8, ext_len=3;
+	while (name_len && fcb[2+name_len-1]==' ') name_len--;
+	while (ext_len && fcb[11+ext_len-1]==' ') ext_len--;
+	return (fcb[2]!=' ' && memchr(fcb+2,' ',name_len)) || memchr(fcb+11,' ',ext_len);
+}
+
+/* One name of a path, long file names on, whose soft spaces (outside quotes, or in a call that reads
+ * short names) DOS_MakeName has kept: they stay where the name, packed as DOS packs it, is one DOS
+ * holds with a space inside, so that a name listed with long names off reaches the same file after
+ * they are turned on (F OO.TXT is not FOO.TXT); elsewhere, in a name whose fields exceed eight or
+ * three characters, they are dropped, as the emulator always has. */
+static void DOS_PathSpacesLFN(char * name,const bool * soft) {
+	const size_t len=strlen(name);
+	size_t i=0;
+	while (i<len && !soft[i]) i++;
+	if (i==len) return;
+	char packed[DOS_PATHLENGTH], upper[DOS_PATHLENGTH];
+	strcpy(packed,name);
+	if (DOS_PathPackName(packed,true)) {
+		strcpy(upper,packed);
+		if (IS_PC98_ARCH || isDBCSCP()) DBCS_upcase(upper);
+		else upcase(upper);
+		/* F OO. is F OO, as the cache reads it */
+		const size_t n=strlen(upper);
+		if (n>1 && upper[n-1]=='.' && upper[n-2]!='.') upper[n-1]=0;
+		if (DOS_ShortNameWithSpace(upper)) {
+			strcpy(name,packed);
+			return;
+		}
+	}
+	char * w=name;
+	for (i=0;i<len;i++)
+		if (!soft[i]) *w++=name[i];
+	*w=0;
+}
+
+/* What a path names, its dots and slashes resolved as DOS_MakeName resolves them; -1 where it does
+ * not resolve. With parent_only, DOS_PATH_ABSENT stands for any name in a directory that exists. */
+enum { DOS_PATH_NO_PARENT, DOS_PATH_ABSENT, DOS_PATH_FILE, DOS_PATH_DIR };
+static int DOS_PathTarget(const char * path,bool parent_only) {
+	char fullname[DOS_PATHLENGTH], parent[DOS_PATHLENGTH];
+	uint8_t drive;
+	if (!DOS_MakeName(path,fullname,&drive)) return -1;
+	strcpy(parent,fullname);
+	char * name=strrchr_dbcs(parent,'\\');
+	if (name) *name=0;
+	else parent[0]=0;
+	if (!Drives[drive]->TestDir(parent)) return DOS_PATH_NO_PARENT;
+	if (parent_only) return DOS_PATH_ABSENT;
+	if (!fullname[0] || Drives[drive]->TestDir(fullname)) return DOS_PATH_DIR;
+	return Drives[drive]->FileExists(fullname) ? DOS_PATH_FILE : DOS_PATH_ABSENT;
+}
+
+/* What MS-DOS 6.22 and 7.10 answer, long names off, by the call that reads the path; 0 lets the
+ * call answer. 5Bh and 6Ch answer as the open or the create they make, and 4Bh as an open but
+ * for a device, which it does not load. */
+struct DOS_PathAnswers {
+	uint8_t ah,al;          /* for AH=56h, AL=0 is the name renamed and AL=1 the new name */
+	uint16_t name;          /* a last name an 8.3 entry cannot hold, or no name at all */
+	uint16_t wildcard;      /* a wildcard in the last name */
+	uint16_t root;          /* the root, where it is not the current directory */
+	uint16_t root_current;  /* the root as the current directory */
+	uint16_t device;        /* a device in a directory that exists */
+	uint16_t no_parent;     /* asked before the call: the directory of the last name does not
+	                         * exist, where the emulator's own answer is another */
+	uint16_t dir,file,absent; /* the call failed with 2 or 3 and its name is a directory, a file,
+	                           * or nothing in a directory that exists */
+};
+
+static const DOS_PathAnswers DOS_PathCalls[]={
+	/*  AH  AL name wild root current device no_parent dir file absent */
+	{0x3d,0,   2,   2,   5,     5,     0,     0,     5,   0,   2},  /* open */
+	{0x3c,0,   2,   2,   5,     5,     0,     0,     5,   0,   0},  /* create */
+	{0x41,0,   3,   3,   5,     5,     5,     0,     2,   0,   2},  /* delete */
+	{0x43,0,   3,   3,   0,     0,     0,     0,     0,   0,   2},  /* get attributes */
+	{0x43,1,   3,   3,   5,     5,     5,     0,     0,   0,   2},  /* set attributes */
+	{0x3b,0,   3,   3,   0,     0,     0,     0,     0,   0,   0},  /* change directory */
+	{0x39,0,   3,   3,   5,     5,     5,     0,     5,   5,   0},  /* make a directory */
+	{0x3a,0,   3,  16,   0,     0,     5,     0,     0,   5,   3},  /* remove a directory */
+	{0x56,0,   3,   3,   2,    16,     5,     0,     0,   0,   2},  /* rename, the name renamed */
+	{0x56,1,   3,   3,   5,     5,     5,     3,     5,   5,   0},  /* rename, the new name */
+	{0x4b,0,   2,   2,   5,     5,     2,     0,     5,   0,   2},  /* load, with or without running */
+};
+
+static const DOS_PathAnswers * DOS_PathAnswersOf(uint8_t ah,uint8_t al) {
+	if (ah==0x5b) ah=0x3c;
+	if (ah==0x4b) al=0;
+	for (const DOS_PathAnswers & a : DOS_PathCalls)
+		if (a.ah==ah && a.al==al) return &a;
+	return NULL;
+}
+
+/* What MS-DOS answers to a program's path before the call reads a directory, long names off; 0
+ * lets the call go on. The call's row in DOS_PathCalls gives the answers that differ by call: a
+ * name an 8.3 entry cannot hold (a character such as " + ; [, a wildcard, two dots, no name
+ * before its dot, three dots or more, a leading space, nothing at all), the root, a device. The
+ * same for every call: a bad name in a directory's place, a climb above the root, a backslash
+ * that ends a path below the root and a device in a directory that does not exist are 3. A space
+ * inside a name is part of it, as DOS_MakeName reads it. \DEV\<device> is left as the device's
+ * name. A network resource is the redirector's and passes untouched. late is set where the answer
+ * comes from what the path names rather than from how it is spelt: a trailing backslash, and
+ * everything after the walk. */
+static uint16_t DOS_PathCheck(char * path,const DOS_PathAnswers * a,bool & late) {
+	late=false;
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	if (Network_IsNetworkResource(path)) return 0;
+# endif
+#endif
+	const char * p=path;
+	uint8_t drive=DOS_GetDefaultDrive();
+	if (p[0] && p[1]==':') {
+		drive=(p[0] | 0x20)-'a';
+		p+=2;
+	}
+	if (!*p) return a->name;
+	if (drive>=DOS_DRIVES || !Drives[drive]) return 0;
+
+	int depth=0;
+	bool lead=false;
+	if (*p!='\\' && *p!='/') {
+		bool sep=true;
+		for (const char * c=Drives[drive]->curdir;*c;c++) {
+			if (lead) lead=false;
+			else if (*c=='\\') { sep=true; continue; }
+			else if (DOS_PathLeadByte((uint8_t)*c)) lead=true;
+			if (sep) depth++;
+			sep=false;
+		}
+	}
+	bool root=false;
+	lead=false;
+	for (const char * c=p, * start=p;;c++) {
+		if (lead) {
+			lead=false;
+			if (*c) continue;
+		}
+		const uint8_t ch=(uint8_t)*c;
+		if (ch && DOS_PathLeadByte(ch)) { lead=true; continue; }
+		if (ch && ch!='\\' && ch!='/') continue;
+		const bool last=!ch;
+		const size_t len=(size_t)(c-start);
+		if (!len) {
+			if (last && c>p) {
+				late=true;
+				if (depth>0) return DOSERR_PATH_NOT_FOUND;
+				root=true;
+			}
+		} else if (strspn(start,".")>=len) {
+			if (len>2) return last ? a->name : DOSERR_PATH_NOT_FOUND;
+			if (len==2 && --depth<0) return DOSERR_PATH_NOT_FOUND;
+			root=depth==0;
+		} else {
+			size_t dots=0;
+			const char * dot=NULL;
+			bool bad=*start==' ', wild=false, lead2=false;
+			for (const char * d=start;d<c;d++) {
+				if (lead2) { lead2=false; continue; }
+				const uint8_t b=(uint8_t)*d;
+				if (DOS_PathLeadByte(b)) lead2=true;
+				else if (b=='.') { if (!dots++) dot=d; }
+				else if (b=='*' || b=='?') wild=true;
+				else if (strchr("\"+,;=[]|<>:",b)) bad=true;
+			}
+			if (bad || dots>1 || dot==start) return last ? a->name : DOSERR_PATH_NOT_FOUND;
+			if (wild) return last ? a->wildcard : DOSERR_PATH_NOT_FOUND;
+			depth++;
+			root=false;
+		}
+		if (last) break;
+		start=c+1;
+	}
+	late=true;
+	if (root) return Drives[drive]->curdir[0] ? a->root : a->root_current;
+	/* \DEV\ in the root is where DOS finds every device, a directory of that name or not */
+	if ((p[0]=='\\' || p[0]=='/') && !strncasecmp(p+1,"DEV",3) && (p[4]=='\\' || p[4]=='/') && p[5] &&
+		!strpbrk(p+5,"\\/") && DOS_FindDevice(p+5)!=DOS_DEVICES)
+		memmove(path,p+5,strlen(p+5)+1);
+	/* A device is reached only through a directory that exists: DOS_FindDevice tests the
+	 * directory for NUL alone, and an open of D:\NOSUCH\CON would reach CON */
+	if (DOS_FindDevice(path)!=DOS_DEVICES) return DOS_PathTarget(path,true)==DOS_PATH_NO_PARENT ? DOSERR_PATH_NOT_FOUND : a->device;
+	if (a->no_parent && DOS_PathTarget(path,true)==DOS_PATH_NO_PARENT) return a->no_parent;
+	return 0;
+}
+
+uint16_t DOS_PathCallError(char * path,uint8_t ah,uint8_t al) {
+	const DOS_PathAnswers * const a=DOS_PathAnswersOf(ah,al);
+	bool late;
+	return a ? DOS_PathCheck(path,a,late) : 0;
+}
+
+/* 4301h, long names off, as MS-DOS reads it: how the path is spelt, then an attribute that is not
+ * read-only, hidden, system or archive (5, whether the file exists or not), then the rest.
+ * DOS_SetFileAttr instead keeps the directory bit as it was and succeeds, the guard against
+ * Windows 95's setup turning WINBOOT.INI into a directory on a FAT image; MS-DOS refuses that
+ * call, and the setup is made to run on MS-DOS. */
+uint16_t DOS_PathSetAttrError(char * path,uint16_t attr) {
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	if (Network_IsNetworkResource(path)) return 0;
+# endif
+#endif
+	bool late;
+	const uint16_t error=DOS_PathCheck(path,DOS_PathAnswersOf(0x43,1),late);
+	if (error && !late) return error;
+	/* a drive that does not exist is the call's answer, 3, as for any other attribute */
+	const uint8_t drive=(path[0] && path[1]==':') ? (uint8_t)((path[0] | 0x20)-'a') : DOS_GetDefaultDrive();
+	if (drive>=DOS_DRIVES || !Drives[drive]) return 0;
+	/* The directory bit is the emulator's own exception, not MS-DOS's: it answers 5 for CX=30h,
+	 * and DOS_SetFileAttr keeps the directory bit as it was and succeeds, which is what lets
+	 * Windows 95's setup turn WINBOOT.INI into a directory. The bit is dropped there. */
+	if (attr & ~(DOS_ATTR_READ_ONLY|DOS_ATTR_HIDDEN|DOS_ATTR_SYSTEM|DOS_ATTR_ARCHIVE|DOS_ATTR_DIRECTORY)) return DOSERR_ACCESS_DENIED;
+	return error;
+}
+
+/* A rename's two names, long names off, in the order MS-DOS reads them: how each is spelt, then
+ * whether both are on one drive (17), then what the name renamed is (2 where it does not exist,
+ * 3 where its directory does not), then what the new name points at */
+uint16_t DOS_PathRenameError(char * oldname,char * newname) {
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	if (Network_IsNetworkResource(oldname) || Network_IsNetworkResource(newname)) return 0;
+# endif
+#endif
+	bool old_late, new_late;
+	const uint16_t old_error=DOS_PathCheck(oldname,DOS_PathAnswersOf(0x56,0),old_late);
+	if (old_error && !old_late) return old_error;
+	const uint16_t new_error=DOS_PathCheck(newname,DOS_PathAnswersOf(0x56,1),new_late);
+	if (new_error && !new_late) return new_error;
+	char fullold[DOS_PATHLENGTH], fullnew[DOS_PATHLENGTH];
+	uint8_t driveold, drivenew;
+	if (!DOS_MakeName(oldname,fullold,&driveold) || !DOS_MakeName(newname,fullnew,&drivenew)) return 0;
+	if (driveold!=drivenew) return DOSERR_NOT_SAME_DEVICE;
+	if (old_error || !new_error) return old_error;
+	/* Renaming onto the clipboard device is the emulator's own extension, which copies the file
+	 * there: DOS_Rename answers it, and the device answer is not this call's. The name is read as
+	 * DOS_Rename reads it, its trailing dots and spaces taken off. */
+	if ((dos_clipboard_device_access==3 || dos_clipboard_device_access==4) && DOS_FindDevice(oldname)==DOS_DEVICES) {
+		const char * last=strrchr_dbcs(newname, '\\');
+		const char * clip=*dos_clipboard_device_name ? dos_clipboard_device_name : "CLIP$";
+		size_t len;
+		last = last ? last+1 : newname;
+		len = strlen(last);
+		while (len && (last[len-1]=='.' || last[len-1]==' ')) len--;
+		if (strlen(clip)==len && !strncasecmp(last, clip, len)) return 0;
+	}
+	switch (DOS_PathTarget(oldname,false)) {
+		case DOS_PATH_NO_PARENT: return DOSERR_PATH_NOT_FOUND;
+		case DOS_PATH_ABSENT: return DOSERR_FILE_NOT_FOUND;
+		default: return new_error;
+	}
+}
+
+/* After a call DOS_PathCallError let through failed with 2 or 3, long names off: what MS-DOS
+ * answers by what the path names, its dots and slashes resolved first, as DOS_MakeName resolves
+ * them. 3 where the directory its last name lies in does not exist, else the call's row in
+ * DOS_PathCalls, the error left as it is where the row holds 0. */
+void DOS_PathCallFailed(const char * path,uint8_t ah,uint8_t al) {
+	if (dos.errorcode!=DOSERR_FILE_NOT_FOUND && dos.errorcode!=DOSERR_PATH_NOT_FOUND) return;
+	const DOS_PathAnswers * const a=DOS_PathAnswersOf(ah,al);
+	if (!a) return;
+#if !defined(OSFREE)
+# if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+	if (Network_IsNetworkResource(path)) return;
+# endif
+#endif
+	uint16_t error=0;
+	switch (DOS_PathTarget(path,false)) {
+		case DOS_PATH_NO_PARENT: error=DOSERR_PATH_NOT_FOUND; break;
+		case DOS_PATH_ABSENT: error=a->absent; break;
+		case DOS_PATH_FILE: error=a->file; break;
+		case DOS_PATH_DIR: error=a->dir; break;
+		default: break;
+	}
+	if (error) DOS_SetError(error);
+}
+
 bool forcelfn = false;
-bool DOS_FindFirst(const char * search,uint16_t attr,bool fcb_findfirst) {
+static bool DOS_FindFirstIntoDTA(const char * search,uint16_t attr,bool fcb_findfirst) {
 	ReplaceCurrentFindSnapshot();
 	LOG(LOG_FILES,LOG_NORMAL)("file search attributes %X name %s",attr,search);
 	DOS_DTA dta(dos.dta());
@@ -982,7 +1387,13 @@ bool DOS_FindFirst(const char * search,uint16_t attr,bool fcb_findfirst) {
 		}
 		dta.SetupSearch(drive, (uint8_t)attr, vol_pattern);
 
-		return Drives[drive]->FindFirst("", dta, fcb_findfirst);
+		/* A search for the label keeps its slot as one for a name does, so the next 4Eh in the
+		 * same DTA and the program's end release it; without it the table fills */
+		if (Drives[drive]->FindFirst("", dta, fcb_findfirst)) {
+			RememberCurrentFindSnapshot(drive, dta, strpbrk(vol_pattern, "*?") != NULL);
+			return true;
+		}
+		return false;
 	}
 
 	if (!DOS_MakeName(search,fullsearch,&drive)) return false;
@@ -1057,6 +1468,22 @@ bool DOS_FindFirst(const char * search,uint16_t attr,bool fcb_findfirst) {
 	return false;
 }
 
+/* MS-DOS searches in a buffer of its own and copies it to the DTA once it has found an entry.
+ * The search above writes the DTA as it goes, so one that found nothing puts back what the
+ * DTA held: the search a program had in progress there goes on. The temporary DTA is this
+ * DOS's own buffer and not a program's: it is left as the search left it, and the shell's
+ * DIR reads from it the drive of a search that found nothing. The search of a long name
+ * handle writes nothing in the DTA. */
+bool DOS_FindFirst(const char * search,uint16_t attr,bool fcb_findfirst) {
+	if (lfn_filefind_handle<LFN_FILEFIND_MAX || dos.dta()==dos.tables.tempdta) return DOS_FindFirstIntoDTA(search,attr,fcb_findfirst);
+	DOS_DTA dta(dos.dta());
+	uint8_t before[DOS_DTA::BLOCK_SIZE];
+	dta.GetBlock(before,sizeof(before));
+	if (DOS_FindFirstIntoDTA(search,attr,fcb_findfirst)) return true;
+	dta.SetBlock(before,sizeof(before));
+	return false;
+}
+
 bool DOS_FindNext(void) {
 	DOS_DTA dta(dos.dta());
 	uint8_t i = dta.GetSearchDrive();
@@ -1086,7 +1513,7 @@ bool DOS_ReadFile(uint16_t entry,uint8_t * data,uint16_t * amount,bool fcb) {
 
 //#if defined(WIN32) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
 #if defined(WIN32)
-#if !defined(OSFREE)
+#if !defined(OSFREE) && !defined(HX_DOS)
     if(Network_IsActiveResource(entry))
         return Network_ReadFile(entry, data, amount);
 #endif
@@ -1690,6 +2117,7 @@ bool DOS_SetFileAttr(char const * const name,uint16_t attr)
 
 	if ((old_attr ^ attr) & DOS_ATTR_VOLUME) { /* change in volume label attribute */
 		LOG(LOG_DOSMISC,LOG_WARN)("Attempted to change volume label attribute of '%s' with SetFileAttr",name);
+		DOS_SetError(DOSERR_ACCESS_DENIED);
 		return false;
 	}
 
@@ -2159,6 +2587,8 @@ bool DOS_FCBCreate(uint16_t seg,uint16_t offset) {
 	return true;
 }
 
+static bool FCBFindFirst(uint16_t seg,uint16_t offset,bool fcb_search);
+
 bool DOS_FCBOpen(uint16_t seg,uint16_t offset) { 
 	DOS_FCB fcb(seg,offset);
 	char shortname[DOS_FCBNAME];uint16_t handle;
@@ -2167,7 +2597,8 @@ bool DOS_FCBOpen(uint16_t seg,uint16_t offset) {
 	/* Search for file if name has wildcards */
 	if (strpbrk(shortname,"*?")) {
 		LOG(LOG_FCB,LOG_WARN)("Wildcards in filename");
-		if (!DOS_FCBFindFirst(seg,offset)) {
+		/* Not an FCB search: MS-DOS leaves the name of the FCB it opens as the program wrote it, and its DTA alone */
+		if (!FCBFindFirst(seg,offset,false)) {
 			fcb.SetSeqData(0xff,0);
 			return false;
 		}
@@ -2218,7 +2649,17 @@ bool DOS_FCBClose(uint16_t seg,uint16_t offset) {
 	return true;
 }
 
-bool DOS_FCBFindFirst(uint16_t seg,uint16_t offset) {
+/* An FCB search runs in the temporary DTA and waits in the program's FCB, as in MS-DOS. The
+ * temporary DTA is also where the path lookups of the long name calls, the FCB rename and the
+ * shell search, and where any other FCB search runs. */
+static void SaveFindSearch(DOS_FCB & find_fcb) {
+	DOS_DTA find_dta(dos.tables.tempdta);
+	uint8_t search[DOS_DTA::SEARCH_SIZE];
+	find_dta.GetBlock(search,sizeof(search));
+	find_fcb.SetSearch(search);
+}
+
+static bool FCBFindFirst(uint16_t seg,uint16_t offset,bool fcb_search) {
 	DOS_FCB fcb(seg,offset);
 	RealPt old_dta=dos.dta();dos.dta(dos.tables.tempdta);
 	char name[DOS_FCBNAME];fcb.GetName(name);
@@ -2226,16 +2667,34 @@ bool DOS_FCBFindFirst(uint16_t seg,uint16_t offset) {
 	fcb.GetAttr(attr); /* Gets search attributes if extended */
 	bool ret=DOS_FindFirst(name,attr,true);
 	dos.dta(old_dta);
-	if (ret) SaveFindResult(fcb);
+	if (ret && fcb_search) {
+		SaveFindSearch(fcb);
+		SaveFindResult(fcb);
+	}
 	return ret;
+}
+
+bool DOS_FCBFindFirst(uint16_t seg,uint16_t offset) {
+	return FCBFindFirst(seg,offset,true);
 }
 
 bool DOS_FCBFindNext(uint16_t seg,uint16_t offset) {
 	DOS_FCB fcb(seg,offset);
+	DOS_DTA find_dta(dos.tables.tempdta);
+	uint8_t search[DOS_DTA::SEARCH_SIZE];
+	/* The bytes are the program's: a drive that is not there names no search */
+	if (!fcb.GetSearch(search) || search[0]>DOS_DRIVES || !Drives[search[0]-1u]) {
+		DOS_SetError(DOSERR_NO_MORE_FILES);
+		return false;
+	}
+	find_dta.SetBlock(search,sizeof(search));
 	RealPt old_dta=dos.dta();dos.dta(dos.tables.tempdta);
 	bool ret=DOS_FindNext();
 	dos.dta(old_dta);
-	if (ret) SaveFindResult(fcb);
+	if (ret) {
+		SaveFindSearch(fcb);
+		SaveFindResult(fcb);
+	}
 	return ret;
 }
 
@@ -2291,14 +2750,24 @@ uint8_t DOS_FCBWrite(uint16_t seg,uint16_t offset,uint16_t recno) {
 	uint32_t size;uint16_t date,time;
 	fcb.GetSizeDateTime(size,date,time);
 	if (pos+towrite>size) size=pos+towrite;
-	//time doesn't keep track of endofday
-	date = DOS_PackDate(dos.date.year,dos.date.month,dos.date.day);
-	uint32_t ticks = mem_readd(BIOS_TIMER);
-	uint32_t seconds = (ticks*10u)/182u;
-	uint16_t hour = (uint16_t)(seconds/3600u);
-	uint16_t min = (uint16_t)((seconds % 3600u)/60u);
-	uint16_t sec = (uint16_t)(seconds % 60u);
-	time = DOS_PackTime(hour,min,sec);
+
+    reg_ax = 0; /* INT1Ah AX=0h Get System time */
+    CALLBACK_RunRealInt(0x1a);
+    if(reg_al) DOS_AddDays(reg_al); /* Consume midnight flag */
+
+    uint64_t ticks = ((uint64_t)reg_cx << 16) | reg_dx;
+    uint64_t biostime = (uint64_t)((100.0 / ((double)PIT_TICK_RATE / 65536.0)) * (double)ticks);
+
+    uint16_t hour, min, sec;
+    biostime /= 100;
+    sec = (uint16_t)(biostime % 60);
+    biostime /= 60;
+    min = (uint16_t)(biostime % 60);
+    biostime /= 60;
+    hour = (uint16_t)(biostime % 24);
+
+    date = DOS_PackDate(dos.date.year, dos.date.month, dos.date.day);
+    time = DOS_PackTime(hour,min,sec);
 	Files[fhandle]->time = time;
 	Files[fhandle]->date = date;
 	fcb.SetSizeDateTime(size,date,time);
@@ -2323,14 +2792,24 @@ uint8_t DOS_FCBIncreaseSize(uint16_t seg,uint16_t offset) {
 	uint32_t size;uint16_t date,time;
 	fcb.GetSizeDateTime(size,date,time);
 	if (pos+towrite>size) size=pos+towrite;
-	//time doesn't keep track of endofday
-	date = DOS_PackDate(dos.date.year,dos.date.month,dos.date.day);
-	uint32_t ticks = mem_readd(BIOS_TIMER);
-	uint32_t seconds = (ticks*10u)/182u;
-	uint16_t hour = (uint16_t)(seconds/3600u);
-	uint16_t min = (uint16_t)((seconds % 3600u)/60u);
-	uint16_t sec = (uint16_t)(seconds % 60u);
-	time = DOS_PackTime(hour,min,sec);
+
+    reg_ax = 0; /* INT1Ah AX=0h Get System time */
+    CALLBACK_RunRealInt(0x1a);
+    if(reg_al) DOS_AddDays(reg_al); /* Consume midnight flag */
+
+    uint64_t ticks = ((uint64_t)reg_cx << 16) | reg_dx;
+    uint64_t biostime = (uint64_t)((100.0 / ((double)PIT_TICK_RATE / 65536.0)) * (double)ticks);
+
+    uint16_t hour, min, sec;
+    biostime /= 100;
+    sec = (uint16_t)(biostime % 60);
+    biostime /= 60;
+    min = (uint16_t)(biostime % 60);
+    biostime /= 60;
+    hour = (uint16_t)(biostime % 24);
+
+    date = DOS_PackDate(dos.date.year, dos.date.month, dos.date.day);
+    time = DOS_PackTime(hour,min,sec);
 	Files[fhandle]->time = time;
 	Files[fhandle]->date = date;
 	fcb.SetSizeDateTime(size,date,time);
@@ -2420,6 +2899,23 @@ bool DOS_FCBGetFileSize(uint16_t seg,uint16_t offset) {
 	return true;
 }
 
+/* An FCB's eight and three name bytes as a name: each field's padding dropped, the dot only before
+ * an extension. A space inside a field is part of the name, as in DOS (FOO     T X is FOO.T X),
+ * which DOS_MakeName keeps with long file names on too. */
+static void DOS_FCBNameJoin(const char * name8,const char * ext3,char * out) {
+	size_t name_len=8, ext_len=3;
+	while (name_len && name8[name_len-1]==' ') name_len--;
+	while (ext_len && ext3[ext_len-1]==' ') ext_len--;
+	memcpy(out,name8,name_len);
+	out+=name_len;
+	if (ext_len) {
+		*out++='.';
+		memcpy(out,ext3,ext_len);
+		out+=ext_len;
+	}
+	*out=0;
+}
+
 bool DOS_FCBDeleteFile(uint16_t seg,uint16_t offset){
 /* Special case: ????????.??? and DOS_ATTR_VOLUME */
     {
@@ -2490,19 +2986,7 @@ bool DOS_FCBDeleteFile(uint16_t seg,uint16_t offset){
         DTAExtendName(name, file_name, ext);
 
         char shortname[DOS_NAMELENGTH_ASCII];
-        unsigned int pos = 0;
-        for(unsigned int i = 0; i < 8; i++) {
-            if(file_name[i] == ' ') break;
-            shortname[pos++] = file_name[i];
-        }
-        if(ext[0] != ' ') {
-            shortname[pos++] = '.';
-            for(unsigned int i = 0; i < 3; i++) {
-                if(ext[i] == ' ') break;
-                shortname[pos++] = ext[i];
-            }
-        }
-        shortname[pos] = 0;
+        DOS_FCBNameJoin(file_name, ext, shortname);
 
         //LOG_MSG("FCB delete found='%s'", shortname);
 
@@ -2615,19 +3099,7 @@ bool DOS_FCBRenameFile(uint16_t seg, uint16_t offset) {
         }
 
         char rename_name[DOS_NAMELENGTH_ASCII];
-        unsigned int pos = 0;
-        for(unsigned int i = 0; i < 8; i++) {
-            if(rename[i] == ' ') break;
-            rename_name[pos++] = rename[i];
-        }
-        if(rename[8] != ' ') {
-            rename_name[pos++] = '.';
-            for(unsigned int i = 8; i < 11; i++) {
-                if(rename[i] == ' ') break;
-                rename_name[pos++] = rename[i];
-            }
-        }
-        rename_name[pos] = 0;
+        DOS_FCBNameJoin(rename, rename + 8, rename_name);
 
         char source_name[DOS_PATHLENGTH];
         char dest_name[DOS_PATHLENGTH];

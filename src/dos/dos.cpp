@@ -20,13 +20,14 @@
  */
 
 
+#include <array>
+#include <cassert>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <stdarg.h>
-#include <stdlib.h>
-#include <string.h>
-#include <assert.h>
-#include <ctype.h>
 #include <sys/stat.h>
-#include <time.h>
 
 #include "control.h"
 #include "dosbox.h"
@@ -640,6 +641,10 @@ extern bool dos_a20_disable_on_exec;
 
 static Bitu DOS_21Handler(void);
 uint16_t DOS_FindFirstPathError(const char * search);
+uint16_t DOS_PathCallError(char * path,uint8_t ah,uint8_t al);
+uint16_t DOS_PathRenameError(char * oldname,char * newname);
+uint16_t DOS_PathSetAttrError(char * path,uint16_t attr);
+void DOS_PathCallFailed(const char * path,uint8_t ah,uint8_t al);
 void XMS_DOS_LocalA20DisableIfNotEnabled(void);
 void XMS_DOS_LocalA20DisableIfNotEnabled_XMSCALL(void);
 #if !defined(OSFREE)
@@ -779,6 +784,7 @@ bool DOS_BreakTest(bool print=true) {
 		if (terminate) {
 			LOG_MSG("Note: DOS break terminating program\n");
 			DOS_Terminate(dos.psp(),false,0);
+			dos.return_mode = RETURN_CTRLC;
 			*appname=0;
 			*appargs=0;
 			return false;
@@ -1094,6 +1100,21 @@ void DOS_FlushSTDIN(void) {
     }
 }
 
+/* A program's call fails with error, where error is not 0 */
+static bool DOS_PathFail(uint16_t error) {
+    if (!error) return false;
+    DOS_SetError(error);
+    reg_ax=error;
+    CALLBACK_SCF(true);
+    return true;
+}
+
+/* A program's path refused before its call reads a directory, long file names off: the call
+ * fails with what MS-DOS answers (DOS_PathCallError) */
+static bool DOS_PathRefused(char * path,uint8_t ah,uint8_t al) {
+    return !uselfn && DOS_PathFail(DOS_PathCallError(path,ah,al));
+}
+
 static Bitu DOS_21Handler(void) {
     bool unmask_irq0 = false;
 
@@ -1295,12 +1316,15 @@ static Bitu DOS_21Handler(void) {
             {
                 uint8_t c;
                 do {
-                    uint16_t n = 1;
-                    if(!DOS_ReadFile(STDIN, &c, &n) || n == 0) {
+                    c = 0;
+                    uint16_t bytes_read = 1;
+                    const bool read_ok = DOS_ReadFile(STDIN, &c, &bytes_read);
+                    const bool is_break = dos.errorcode == DOSERR_CTRLC && c == ASCII_ETX;
+                    if(bytes_read == 0 || (!read_ok && !is_break)) {
                         c = 0; /* FIX_ME: Handle end of file condition */
                         break;
                     }
-                    if(c == 3) {
+                    if(c == ASCII_ETX) {
                         DOS_BreakAction();
                         if(!DOS_BreakTest()) return CBRET_NONE;
                         if(DOS_IsSTDINRegularFile())
@@ -1335,6 +1359,7 @@ static Bitu DOS_21Handler(void) {
                 PhysPt data=SegPhys(ds)+reg_dx;
                 uint8_t free=mem_readb(data);
                 uint8_t read=0;uint8_t c;uint16_t n=1;
+                std::array<uint8_t, 256> tab_width = {};
                 if (!free) break;
                 free--;
                 for(;;) {
@@ -1346,6 +1371,15 @@ static Bitu DOS_21Handler(void) {
                         continue;
                     if (c == 8) {           // Backspace
                         if (read) { //Something to backspace.
+                            if (mem_readb(data + read + 1) == '\t') {
+                                for (auto width = tab_width[read - 1]; width > 0; width--) {
+                                    c = 8;   DOS_WriteFile(STDOUT,&c,&n);
+                                    c = ' '; DOS_WriteFile(STDOUT,&c,&n);
+                                    c = 8;   DOS_WriteFile(STDOUT,&c,&n);
+                                }
+                                --read;
+                                continue;
+                            }
                             Bitu flag = 0;
                             for(uint8_t pos = 0 ; pos < read ; pos++) {
                                 c = mem_readb(data + pos + 2);
@@ -1414,6 +1448,11 @@ static Bitu DOS_21Handler(void) {
                         if(CURSOR_POS_COL(page) > col)
                             INT10_SetCursorPos(row, col, page); // stay where we were
                         continue;
+                    }
+                    if (c == '\t') {
+                        uint8_t page = real_readb(BIOSMEM_SEG, BIOSMEM_CURRENT_PAGE);
+                        // Save the expanded width; after echoing, the cursor is at a tab stop.
+                        tab_width[read] = (uint8_t)(8 - (CURSOR_POS_COL(page) & 7));
                     }
                     DOS_WriteFile(STDOUT,&c,&n);
                     mem_writeb(data+read+2,c);
@@ -1966,11 +2005,13 @@ static Bitu DOS_21Handler(void) {
             break;
         case 0x39:      /* MKDIR Create directory */
             MEM_StrCopy(SegPhys(ds)+reg_dx,name1,DOSNAMEBUF);
+            if (DOS_PathRefused(name1,0x39,0)) break;
 			force_sfn = true;
             if (DOS_MakeDir(name1)) {
                 reg_ax=0x05;    /* ax destroyed */
                 CALLBACK_SCF(false);
             } else {
+                if (!uselfn) DOS_PathCallFailed(name1,0x39,0);
                 reg_ax=dos.errorcode;
                 CALLBACK_SCF(true);
             }
@@ -1978,11 +2019,13 @@ static Bitu DOS_21Handler(void) {
             break;
         case 0x3a:      /* RMDIR Remove directory */
             MEM_StrCopy(SegPhys(ds)+reg_dx,name1,DOSNAMEBUF);
+            if (DOS_PathRefused(name1,0x3a,0)) break;
 			force_sfn = true;
             if  (DOS_RemoveDir(name1)) {
                 reg_ax=0x05;    /* ax destroyed */
                 CALLBACK_SCF(false);
             } else {
+                if (!uselfn) DOS_PathCallFailed(name1,0x3a,0);
                 reg_ax=dos.errorcode;
                 CALLBACK_SCF(true);
                 LOG(LOG_DOSMISC,LOG_NORMAL)("Remove dir failed on %s with error %X",name1,dos.errorcode);
@@ -1991,7 +2034,8 @@ static Bitu DOS_21Handler(void) {
             break;
         case 0x3b:      /* CHDIR Set current directory */
             MEM_StrCopy(SegPhys(ds)+reg_dx,name1,DOSNAMEBUF);
-            if  (DOS_ChangeDir(name1)) {
+            if (DOS_PathRefused(name1,0x3b,0)) break;
+            if (DOS_ChangeDir(name1)) {
                 reg_ax=0x00;    /* ax destroyed */
                 CALLBACK_SCF(false);
             } else {
@@ -2000,13 +2044,15 @@ static Bitu DOS_21Handler(void) {
             }
             break;
         case 0x3c:      /* CREATE Create or truncate file */
-			force_sfn = true;
             unmask_irq0 |= disk_io_unmask_irq0;
             MEM_StrCopy(SegPhys(ds)+reg_dx,name1,DOSNAMEBUF);
+            if (DOS_PathRefused(name1,0x3c,0)) break;
+			force_sfn = true;
             if (DOS_CreateFile(name1,reg_cx,&reg_ax)) {
                 diskio_delay_handle(reg_ax, 2048);
                 CALLBACK_SCF(false);
             } else {
+                if (!uselfn) DOS_PathCallFailed(name1,0x3c,0);
                 reg_ax=dos.errorcode;
                 CALLBACK_SCF(true);
             }
@@ -2065,6 +2111,7 @@ static Bitu DOS_21Handler(void) {
                 }
             }
 #endif
+            if (DOS_PathRefused(name1,0x3d,0)) break;
 			uint8_t oldal=reg_al;
 			force_sfn = true;
             if (DOS_OpenFile(name1,reg_al,&reg_ax)) {
@@ -2084,6 +2131,7 @@ static Bitu DOS_21Handler(void) {
 					diskio_delay_handle(reg_ax, 1024);
 					CALLBACK_SCF(false);
 				} else {
+                    if (!uselfn) DOS_PathCallFailed(name1,0x3d,0);
                     reg_ax=dos.errorcode;
                     CALLBACK_SCF(true);
                 }
@@ -2301,11 +2349,13 @@ static Bitu DOS_21Handler(void) {
         case 0x41:                  /* UNLINK Delete file */
             unmask_irq0 |= disk_io_unmask_irq0;
             MEM_StrCopy(SegPhys(ds)+reg_dx,name1,DOSNAMEBUF);
+            if (DOS_PathRefused(name1,0x41,0)) break;
 			force_sfn = true;
             if (DOS_UnlinkFile(name1)) {
                 diskio_delay_drive((name1[1] == ':') ? toupper(name1[0]) - 'A' : DOS_GetDefaultDrive(), 1024);
                 CALLBACK_SCF(false);
             } else {
+                if (!uselfn) DOS_PathCallFailed(name1,0x41,0);
                 reg_ax=dos.errorcode;
                 CALLBACK_SCF(true);
             }
@@ -2329,6 +2379,9 @@ static Bitu DOS_21Handler(void) {
         case 0x43:                  /* Get/Set file attributes */
             unmask_irq0 |= disk_io_unmask_irq0;
             MEM_StrCopy(SegPhys(ds)+reg_dx,name1,DOSNAMEBUF);
+            if (reg_al==1 && !uselfn) {
+                if (DOS_PathFail(DOS_PathSetAttrError(name1,reg_cx))) break;
+            } else if (DOS_PathRefused(name1,0x43,reg_al)) break;
             switch (reg_al) {
                 case 0x00:              /* Get */
                     {
@@ -2338,6 +2391,7 @@ static Bitu DOS_21Handler(void) {
                             reg_ax=attr_val; /* Undocumented */   
                             CALLBACK_SCF(false);
                         } else {
+                            if (!uselfn) DOS_PathCallFailed(name1,0x43,0);
                             CALLBACK_SCF(true);
                             reg_ax=dos.errorcode;
                         }
@@ -2348,6 +2402,7 @@ static Bitu DOS_21Handler(void) {
                         reg_ax=0x202;   /* ax destroyed */
                         CALLBACK_SCF(false);
                     } else {
+                        if (!uselfn) DOS_PathCallFailed(name1,0x43,1);
                         CALLBACK_SCF(true);
                         reg_ax=dos.errorcode;
                     }
@@ -2478,7 +2533,17 @@ static Bitu DOS_21Handler(void) {
                 block.LoadData();
                 CommandTail ctail;
                 MEM_BlockRead(Real2Phys(block.exec.cmdtail),&ctail,sizeof(CommandTail));
-                if (DOS_Execute(name1,SegPhys(es)+reg_bx,reg_al)) {
+                /* A program's load (AL 0, 1 or 3) reads its path as MS-DOS does. The shell starts
+                 * every program through CALLBACK_RunRealInt, whose INT 21h returns into the
+                 * callback area, and keeps the emulator's answers: it prints the error it gets. A
+                 * resident program that chains INT 21h with a far call hides that return, and the
+                 * shell's load is then read as a program's */
+                const uint8_t mode=reg_al & 0x7f;
+                const bool program=(mode==0 || mode==1 || mode==3) && ((cpu.pmode && !GETFLAG(VM)) ||
+                    !CALLBACK_RealIntReturn(0x21,mem_readw(SegPhys(ss)+reg_sp+2),mem_readw(SegPhys(ss)+reg_sp)));
+                if (program && DOS_PathRefused(name1,0x4b,reg_al)) {
+                    /* refused before anything is loaded */
+                } else if (DOS_Execute(name1,SegPhys(es)+reg_bx,reg_al)) {
                     strcpy(appname, name1);
                     strncpy(appargs, ctail.buffer, sizeof(appargs));
                     if(ctail.count < sizeof(appargs))
@@ -2486,6 +2551,7 @@ static Bitu DOS_21Handler(void) {
                     else
                         appname[sizeof(appargs) - 1] = 0;
                 } else {
+                    if (program && !uselfn) DOS_PathCallFailed(name1,0x4b,reg_al);
                     reg_ax=dos.errorcode;
                     CALLBACK_SCF(true);
                 }
@@ -2630,12 +2696,14 @@ static Bitu DOS_21Handler(void) {
             reg_al=0xf0;    /* al destroyed */
             break;
         case 0x56:                  /* RENAME Rename file */
-			force_sfn = true;
             MEM_StrCopy(SegPhys(ds)+reg_dx,name1,DOSNAMEBUF);
             MEM_StrCopy(SegPhys(es)+reg_di,name2,DOSNAMEBUF);
+            if (!uselfn && DOS_PathFail(DOS_PathRenameError(name1,name2))) break;
+			force_sfn = true;
             if (DOS_Rename(name1,name2)) {
                 CALLBACK_SCF(false);            
             } else {
+                if (!uselfn) DOS_PathCallFailed(name1,0x56,0);
                 reg_ax=dos.errorcode;
                 CALLBACK_SCF(true);
             }
@@ -2726,8 +2794,11 @@ static Bitu DOS_21Handler(void) {
         case 0x5b:                  /* Create new file */
             {
                 MEM_StrCopy(SegPhys(ds)+reg_dx,name1,DOSNAMEBUF);
+                if (DOS_PathRefused(name1,0x5b,0)) break;
                 uint16_t handle;
-                if (DOS_OpenFile(name1,0,&handle)) {
+                /* A device is opened, as by 3Ch, long file names off: MS-DOS refuses only a file
+                 * that exists */
+                if ((uselfn || DOS_FindDevice(name1)==DOS_DEVICES) && DOS_OpenFile(name1,0,&handle)) {
                     DOS_CloseFile(handle);
                     DOS_SetError(DOSERR_FILE_ALREADY_EXISTS);
                     reg_ax=dos.errorcode;
@@ -2738,6 +2809,7 @@ static Bitu DOS_21Handler(void) {
                     reg_ax=handle;
                     CALLBACK_SCF(false);
                 } else {
+                    if (!uselfn) DOS_PathCallFailed(name1,0x5b,0);
                     reg_ax=dos.errorcode;
                     CALLBACK_SCF(true);
                 }
@@ -3179,15 +3251,25 @@ static Bitu DOS_21Handler(void) {
         case 0x6b:                  /* NULL Function */
             goto default_fallthrough;
 #endif
-        case 0x6c:                  /* Extended Open/Create */
+        case 0x6c: {                /* Extended Open/Create */
             MEM_StrCopy(SegPhys(ds)+reg_si,name1,DOSNAMEBUF);
-            if (DOS_OpenFileExtended(name1,reg_bx,reg_cx,reg_dx,&reg_ax,&reg_cx)) {
+            /* The path is read as the open (3Dh) or the create (3Ch) the action makes, once
+             * DOS_OpenFileExtended would take the action */
+            const uint8_t as_call=(reg_dx & 0xf0) ? 0x3c : 0x3d;
+            if (reg_dx && (reg_dx & 0x0f)<=2 && (reg_dx & 0xf0)<=0x10 && DOS_PathRefused(name1,as_call,0)) break;
+            /* A device is opened where the action fails a file that exists, as by 5Bh, and CX says
+             * it was created, as MS-DOS says */
+            const bool device_new=!uselfn && reg_dx==0x10 && DOS_FindDevice(name1)!=DOS_DEVICES;
+            if (DOS_OpenFileExtended(name1,reg_bx,reg_cx,device_new ? 0x11 : reg_dx,&reg_ax,&reg_cx)) {
+                if (device_new) reg_cx=2;
                 CALLBACK_SCF(false);
             } else {
+                if (!uselfn) DOS_PathCallFailed(name1,as_call,0);
                 reg_ax=dos.errorcode;
                 CALLBACK_SCF(true);
             }
             break;
+        }
 #if !defined(OSFREE)
         case 0x6d:                  /* ROM - Find first ROM program */
             LOG(LOG_DOSMISC, LOG_ERROR)("DOS:ROM - Find first ROM program not implemented");
@@ -4868,9 +4950,6 @@ public:
 
 		DOS_IHSEG = DOS_GetMemory(1,"DOS_IHSEG");
 
-		// Keep CON separate from and below the information block.
-		DOS_CONDRV_SEG = DOS_GetMemory(0x04,"DOS_CONDRV_SEG");
-
 		/* DOS_INFOBLOCK_SEG contains the entire List of Lists, though the INT 21h call returns seg:offset with offset nonzero */
 		/* NTS: DOS_GetMemory() allocation sizes are in PARAGRAPHS (16-byte units) not bytes */
 		/* NTS: DOS_INFOBLOCK_SEG must be 0x32 paragraphs. SDA_SEG must be located at INFOBLOCK_SEG+0x32, so that the current PSP
@@ -4890,6 +4969,14 @@ public:
 		DOS_SDA_SEG = DOS_GetMemory(DOS_SDA_SEG_SIZE>>4,"DOS_SDA_SEG");		// was 0xB2  (0xB2 + 0x56 = 0x108)
 		DOS_SDA_OFS = 0;
 		DOS_SDA_BASE_SEG = DOS_SDA_SEG;
+
+        // Keep the synthetic CON header after the List of Lists structure. DOSBox-X
+        // does not implement a console I/O DOS device so a dummy device header is
+        // placed in the device chain. Windows 3.x's is sensitive to a physically low
+        // copy of the CON device presumambly thinking it is part of IO.SYS's real
+        // implementaiton. A device placed after the List of Lists is treated as a 3rd
+        // party CON device.
+        DOS_CONDRV_SEG = DOS_GetMemory(0x04,"DOS_CONDRV_SEG");
 
 		DOS_CDS_SEG = DOS_GetMemory(0x10,"DOS_CDA_SEG");		// was 0x108
 

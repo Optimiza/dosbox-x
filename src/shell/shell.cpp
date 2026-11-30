@@ -1915,6 +1915,7 @@ void SHELL_MessagesInit() {
 	MSG_Add("SHELL_CMD_VOL_SERIAL_NOLABEL","has no label\n");
 	MSG_Add("SHELL_CMD_VOL_SERIAL_LABEL","is %s\n");
 	MSG_Add("SHELL_ILLEGAL_PATH","Path not found\n");
+	MSG_Add("SHELL_ILLEGAL_PATH_NAME","Path not found - %s\n");
 	MSG_Add("SHELL_ILLEGAL_DRIVE","Invalid drive specification\n");
 	MSG_Add("SHELL_CMD_HELP","If you want a list of all supported internal commands type \033[33;1mHELP /ALL\033[0m.\nYou can also find external commands on the Z: drive as programs.\nA short list of the most often used commands:\n");
 	MSG_Add("SHELL_CMD_HELP_END1","External commands such as \033[33;1mMOUNT\033[0m and \033[33;1mIMGMOUNT\033[0m can be found on the Z: drive.\n");
@@ -1923,6 +1924,7 @@ void SHELL_MessagesInit() {
 	MSG_Add("SHELL_CMD_ECHO_OFF","ECHO is off.\n");
 	MSG_Add("SHELL_ILLEGAL_SWITCH","Invalid switch - %s\n");
 	MSG_Add("SHELL_INVALID_PARAMETER","Invalid parameter - %s\n");
+	MSG_Add("SHELL_TOO_MANY_PARAMETERS","Too many parameters - %s\n");
 	MSG_Add("SHELL_MISSING_PARAMETER","Required parameter missing.\n");
 	MSG_Add("SHELL_MISSING_FILE","The following file is missing or corrupted: %s\n");
 	MSG_Add("SHELL_CMD_CHDIR_ERROR","Invalid directory - %s\n");
@@ -1999,6 +2001,10 @@ void SHELL_MessagesInit() {
 	MSG_Add("SHELL_CMD_VTEXT_ON","DOS/V V-text is currently enabled.\n");
 	MSG_Add("SHELL_CMD_VTEXT_OFF","DOS/V V-text is currently disabled.\n");
 	MSG_Add("SHELL_ALLFILES_CHAR", "a");
+    MSG_Add("SHELL_CMD_CHOICE_TIMEOUT_ERROR", "CHOICE: Incorrect timeout syntax. Expected form: Tc,nn or T:c,nn\n");
+    MSG_Add("SHELL_CMD_CHOICE_SWITCH_ERROR", "CHOICE: Switch syntax is invalid. Expected form: /C[:]choices\n");
+    MSG_Add("SHELL_CMD_CHOICE_DEFAULT_ERROR", "CHOICE: Your default choice is not one of the valid choices.\n");
+    MSG_Add("SHELL_CMD_CHOICE_SYNTAX_ERROR", "Switch on command line is not valid. Expected form:\n    CHOICE [/C[:]choices] [/N] [/S] [/T[:]c,nn] [text]\n");
 
 	std::string mapper_keybind = mapper_event_keybind_string("host");
 	if (mapper_keybind.empty()) mapper_keybind = "unbound";
@@ -2188,11 +2194,11 @@ void SHELL_MessagesInit() {
 	MSG_Add("SHELL_CMD_LOADHIGH_HELP_LONG","LH              [drive:][path]filename [parameters]\n"
 			"LOADHIGH        [drive:][path]filename [parameters]\n");
 	MSG_Add("SHELL_CMD_CHOICE_HELP","Waits for a user keypress to choose one of a set of choices.\n");
-	MSG_Add("SHELL_CMD_CHOICE_HELP_LONG","CHOICE [/C:choices] [/N] [/S] /T[:]c,nn text\n\n"
+	MSG_Add("SHELL_CMD_CHOICE_HELP_LONG","CHOICE [/C[:]choices] [/N] [/S] [/T[:]c,nn] [text]\n\n"
 			"  /C[:]choices Specifies allowable keys.  Default is: yn.\n"
 			"  /N           Do not display the choices at end of prompt.\n"
-			"  /S           Enables case-sensitive choices to be selected.\n"
-			"  /T[:]c,nn    Default choice to c after nn seconds.\n"
+			"  /S           Treats choice keys as case-sensitive.\n"
+			"  /T[:]c,nn    Default choice to c after <nn> seconds.\n"
 			"  text         The text to display as a prompt.\n\n"
 			"ERRORLEVEL is set to offset of key user presses in choices.\n");
 	MSG_Add("SHELL_CMD_ATTRIB_HELP","Displays or changes file attributes.\n");

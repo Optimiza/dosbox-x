@@ -1094,7 +1094,7 @@ bool Overlay_Drive::FindNext(DOS_DTA & dta) {
 	uint16_t id = lfn_filefind_handle>=LFN_FILEFIND_MAX?dta.GetDirID():ldid[lfn_filefind_handle];
 
 again:
-	if (!dirCache.FindNext(id,dir_ent,ldir_ent)) {
+	if (!dirCache.FindNext(id,dir_ent,ldir_ent,srch_pattern)) {
 		if (lfn_filefind_handle<LFN_FILEFIND_MAX) {
 			ldid[lfn_filefind_handle]=0;
 			ldir[lfn_filefind_handle]="";
@@ -1104,8 +1104,7 @@ again:
 	}
 	/* A search for the label alone lists no file: read on to the end, which ends the search */
 	if (srch_attr == DOS_ATTR_VOLUME) goto again;
-	if(!WildFileCmp(dir_ent,srch_pattern)&&!LWildFileCmp(ldir_ent,srch_pattern)) goto again;
-
+	if(!WildFileCmp(dir_ent,srch_pattern)&&!LWildFileCmp(ldir_ent,srch_pattern)&&!dirCache.FoundByAlias(srch_pattern)) goto again;
 	strcpy(full_name,lfn_filefind_handle>=LFN_FILEFIND_MAX?srchInfo[id].srch_dir:(ldir[lfn_filefind_handle]!=""?ldir[lfn_filefind_handle].c_str():"\\"));
 	if (strlen(full_name)+strlen(dir_ent)>=CROSS_LEN||strlen(full_name)+strlen(ldir_ent)>=CROSS_LEN) { unfit_skipped++; goto again; } // its host path would not fit
 	if (IsRootDotEntry(dir_ent,full_name)) goto again;

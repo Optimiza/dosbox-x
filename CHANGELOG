@@ -1,4 +1,106 @@
 Next version:
+  - [AI] Added machine=svga_s3virgedx and machine=svga_s3virgegx, the S3
+    ViRGE/DX (86C375) and ViRGE/GX (86C385). They are emulated like the
+    ViRGE apart from their IDs: PCI ID 8A01h (CR2D/CR2E 8Ah/01h), CR6F
+    bit 0 set on the GX, and the BIOS flag CR6C bit 0 set, without which the
+    Windows 98 S3 ViRGE driver does not start the card (Device Manager code
+    24). (joncampbell123)
+  - [AI] S3 Trio64V+/ViRGE: in 15/16-bit, 24-bit and 32-bit color modes the
+    hardware cursor is drawn on top of the Streams Processor overlay, as in
+    256-color modes and the ViRGE/VX datasheet. Windows 98 XingMPEG uses an
+    opaque overlay (no color key) when the driver does not report color
+    keying as free, and the mouse cursor disappeared behind the video.
+    (joncampbell123)
+  - [AI] S3 ViRGE: the MCLK PLL reads back 40MHz (SR10/SR11 = 43h/36h)
+    instead of 50MHz. The S3 Windows 3.1 and Windows 98 drivers' overlay
+    tables allow a 1.0x YUV overlay at 800x600 in 64K colors at 40MHz but
+    ask for 1.5x at 50MHz, which made XingMPEG play at half width in
+    Windows 3.1 and without the overlay in Windows 98. (joncampbell123)
+  - [AI] S3 Trio64V+/ViRGE: the VGA registers 3B0h-3DFh can also be
+    accessed at MMIO offsets 83B0h-83DFh, as in the ViRGE/VX datasheet;
+    only 83D4h, 83D5h and 83DAh were decoded before. The Windows 98 ViRGE
+    driver (S3V.DRV) reads SR18 and the MCLK PLL through 83C4h/83C5h when
+    it decides whether to offer the DirectDraw overlay, and got FFh, so
+    it never offered one and XingMPEG played without the YUV overlay.
+    (joncampbell123)
+  - [AI] S3 Trio64V+/ViRGE: in 256-color modes with the Streams Processor
+    on (CR67 bits 3-2 = 11), the hardware cursor colors are 24-bit RGB
+    from the color stacks instead of palette indexes, as the cursor is
+    overlaid on the Streams Processor output. The Windows 3.1 driver writes
+    FC FC FC for white then, and the cursor turned blue while XingMPEG used
+    the overlay. The X11 cursor mode in 256-color modes now looks up the
+    palette instead of drawing the raw stack bytes. (joncampbell123)
+  - [AI] S3 Trio64V+/ViRGE: the Streams Processor draws a YUV secondary
+    stream (video overlay) over a 15/16-bit desktop too, not only over a
+    256-color one. XingMPEG on the Windows 3.1 ViRGE/VX driver in 64K
+    colors showed only the magenta color key. (joncampbell123)
+  - [AI] S3 Trio64V+/ViRGE: the secondary stream's horizontal scaling
+    follows the datasheet DDA (K1 = W0 - 1, K2 = W0 - W1, accumulator
+    2(W0 - 1) - (W1 - 1)) and no longer reads past the end of the source
+    line, which showed as a green column at the right edge of XingMPEG's
+    video. A YUV overlay is also drawn over 24bpp and 32bpp desktops.
+    (joncampbell123)
+  - [AI] S3 ViRGE/ViRGE VX: CR67 color mode 1101b is 24-bit color as in the
+    ViRGE/VX datasheet, and on the VX 0010b and 0100b are 15 and 16-bit
+    color. The VESA BIOS writes 1101b for its 24bpp modes on these cards.
+    (joncampbell123)
+  - [AI] S3 ViRGE/ViRGE VX: the Memory Port Controller (MM8200-MM820C), DMA
+    (MM8220-MM8224, MM8580-MM8588) and LPB (MMFF00-MMFF5C) registers read
+    back what was written, or their datasheet power-on defaults, instead
+    of 0xFFFFFFFF. The LPB FIFO status reports empty FIFOs and the serial
+    port reports the DDC lines. The Windows 3.1 ViRGE/VX driver
+    read-modify-writes some of them when XingMPEG starts the overlay.
+    (joncampbell123)
+  - [AI] S3 ViRGE/ViRGE VX: the MCLK PLL (SR10/SR11) reads back its 45MHz
+    power-on value instead of 0. The Windows 3.1 S3 DCI library sizes the
+    overlay source from MCLK, and on the ViRGE/VX XingMPEG drew its video
+    at a fraction of the window width for the overlay to stretch back.
+    (joncampbell123)
+  - [AI] S3 ViRGE/ViRGE VX: the VESA BIOS mode set takes the refresh rate
+    from the S3 BIOS refresh flags in CR52/CR41, coded as the Windows 3.1
+    S3VIRGE.DRV REFRESH= setting writes them, instead of always 70Hz, and
+    no longer overwrites those flags. The defaults give 60Hz at 640x480
+    and 800x600, 70Hz at 1024x768 and 85Hz at 1280x1024. The plain ViRGE
+    reports 1-cycle EDO memory and a 50MHz MCLK (SR10/SR11 = 40h/1Ah).
+    S3's Windows 3.1 DCI library picks the video overlay's horizontal
+    decimation from refresh, memory type and MCLK; XingMPEG in 800x600
+    64K colors drew its video at half width at 70Hz. (joncampbell123)
+  - [AI] S3 ViRGE/VX: CR36 and CR37 report the video memory as the VX
+    encodes it (CR36 bits 6-5 the size, 2 to 8MB, CR37 nothing reserved
+    off-screen), instead of the older S3 values that the VX reads as 2MB
+    with 4MB reserved. The Windows 3.1 S3VIRGE.DRV driver computed a
+    negative memory size from them and Windows exited to DOS when it
+    started, and the Windows 98 S3V.DRV driver wrapped it around to 62MB
+    and ended in a Windows protection error in 640x480 256 colors.
+    (joncampbell123)
+  - [AI] DOS: an FCB random block write of no records (INT 21h AH=28h with
+    CX=0), which sets the file size, stamps the file with the time of day
+    from INT 1Ah as an FCB write does, instead of keeping its old time.
+    (joncampbell123)
+  - [AI] DOS: COPY, DEL, TYPE, ATTRIB, TRUENAME, CD, MD, RD, DIR and
+    REN answer MS-DOS's message on a drive that is not mounted, "Invalid
+    drive specification", and ATTRIB its "Path not found - <the path>",
+    instead of the path they cannot reach; CD keeps the mount hint it
+    prints at the Z: prompt. (Optimiza)
+  - [AI] DOS: a divide error ends the program as MS-DOS ends it, with
+    "Divide overflow" on the console, instead of running the instruction
+    that divided again for ever. XCOPY to a drive that is not mounted
+    filled the emulator's log until the run was killed. (Optimiza)
+  - [AI] DOS: a find call leaves the state of another search as MS-DOS
+    6.22 and 7.10 do: a FindFirst that finds nothing leaves the DTA as it
+    was, a long name search and an AH=0Fh open by wildcards write nothing
+    into the program's DTA, an FCB search keeps its state in the program's
+    FCB, the DTA template is padded with spaces and read byte for byte, and
+    the search number a CD image's search takes from the DTA is checked.
+    (Optimiza)
+  - [AI] DOS: a search for the volume label that finds none gives back its
+    slot of the search table, so repeating it no longer ends the other
+    searches in progress. (Optimiza)
+  - [AI] DOS: a search for one exact name no longer copies the whole
+    folder, and a search whose DTA a program saved, restored and edited
+    goes on as MS-DOS's does. (Optimiza)
+  - [AI] LABEL, VOL, TREE, CD, IMGMAKE and START no longer end the emulator
+    on a drive that is not mounted. (Optimiza)
   - [AI] DOS: a CD image answers a search as MSCDEX does: its files and
     directories carry the attributes MSCDEX gives them, the label comes only
     to a search for the label alone, a missing directory answers error 2, and
@@ -226,6 +328,10 @@ Next version:
   - [AI] Fixed RPC debugger agent to compile on Linux, added Linux support code.
     Add option to prompt or not prompt for a folder.
     (joncampbell123)
+  - Voodoo (OpenGL): Triangles and fast fills are now clipped to the clip
+    rectangle. A screen smaller than the Voodoo mode (320x240 centred in a
+    Voodoo Graphics 512x384 mode) was drawn across the whole mode.
+    (ali-mosavian)
   - macOS: Switching to full screen or zooming the window with output=opengl
     no longer garbles the picture (the image sheared into several copies with
     video memory junk below). The window surface DOSBox-X also uses on the
@@ -380,6 +486,31 @@ Next version:
     environment from an LFN path. (cimarronm)
   - DOS: INT 21h AH=56h now returns path not found when the destination
     directory does not exist. (cimarronm)
+  - Windows: Fix Ctrl+Break wasn't recognized (maron2000, zhro)
+  - Fixed Ctrl+C and Ctrl+Break handling for CON input (maron2000)
+  - Fixed Ctrl+C handling for redirected STDIN in AH=08h (maron2000)
+  - DOS: Fixed memory corruption in INT 2Fh AX=1611h by returning shell parameter
+    pointers rather than writing to caller-provided addresses. (cimarronm)
+  - DOS: Fixed Windows 3.1 MS-DOS Prompt locking when traversing the device
+    chain. The synthetic CON header remains after DOS kernel structures while
+    a lower-segment alias preserves compatibility with Quarterdeck Manifest.
+    (cimarronm)
+  - macOS: Fixed first character dropped in newline of dialog (vasco9244,
+    maron2000)  
+  - Fixed CHOICE /T timeout handling and syntax validation (maron2000)
+  - Fixed image file lock inheritance during reboot (maron2000)
+  - Remove UTF-8 characters from .conf file (maron2000)
+  - DOS: Fixed buffered console input (INT 21h AH=0Ah) so Backspace erases the
+    complete visual expansion of a preceding tab (cimarronm)
+  - FCB: Align timestamp calculation and add INT 1Ah handling (maron2000)
+  - Voodoo OpenGL: clip triangles and fast fills to the clip rectangle 
+    (ali-mosavian)
+  - Fixed read-only file creation on Windows and POSIX hosts (zhro)
+  - Fixed legacy DTA memory corruption during LFN FindFirst (zhro)
+  - Added missing delete[] to avoid memory leak (maron2000)
+  - CHOICE: Fixed error message to match genuine MS-DOS (maron2000)
+  - Fixed Ctrl+C handling in INT 21h/AH=08h and termination status in AH=4Dh
+    (zhro)
 
 2026.10.01:
   - Fixed DOS FCB operations trying to read/write from device_CON when performed

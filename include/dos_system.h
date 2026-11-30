@@ -204,6 +204,11 @@ class DOS_Drive;
 #define MAX_OPENDIRS 2048
 //Can be high as it's only storage (16 bit variable)
 
+/* Whether name (upper case) is one DOS holds with a space inside it, as 3Ch of F OO.TXT makes it:
+ * one to eight bytes before one dot and up to three after it, the name neither starting nor ending
+ * with a space and the extension not ending with one, every other byte one an 8.3 name holds. */
+bool DOS_ShortNameWithSpace(const char* name);
+
 class DOS_Drive_Cache {
 public:
 	DOS_Drive_Cache					(void);
@@ -221,8 +226,8 @@ public:
 	char*		GetExpandName		(const char* path);
 	bool		GetShortName		(const char* fullname, char* shortname);
 
-	bool		FindFirst			(char* path, uint16_t& id);
-    bool        FindNext            (uint16_t id, char* &result, char* &lresult);
+	bool		FindFirst			(char* path, uint16_t& id, const char* pattern);
+    bool        FindNext            (uint16_t id, char* &result, char* &lresult, const char* pattern);
     uint32_t    FindGeneration      (uint16_t id) const {
         return (id < MAX_OPENDIRS && dirFindFirst[id]) ? dirFindFirstGeneration[id] : 0;
     }
@@ -236,6 +241,7 @@ public:
 	bool		MoveEntry			(const char* from, const char* to, bool isDir);
 	bool		HoldsFolderOf		(const char* path);
 	void		SearchesRenamed		(const char* from, const char* to);
+	void		WidenSearchesIn		(const char* dir);
 	void		SearchesRemoved		(const char* dir, uint16_t date, uint16_t time);
 	const char*	RenamedSearchDir	(uint16_t id);
 	bool		RemovedSearchDir	(uint16_t id, uint16_t& date, uint16_t& time);
@@ -244,23 +250,24 @@ public:
 	void		MediaChange			(void);
 	void		SetLabel			(const char* vname,bool cdrom,bool allowupdate);
 	char*		GetLabel			(void) { return label; };
+	bool		FoundByAlias		(const char* pattern) const;
 
+	struct SpacedNames;
 	class CFileInfo {
 	public:
 		CFileInfo(void) {
 			orgname[0] = shortname[0] = 0;
-			isOverlayDir = isDir = false;
+			isOverlayDir = isDir = spaced = false;
 			nextEntry = shortNr = 0;
 		}
-		~CFileInfo(void) {
-			for (uint32_t i=0; i<fileList.size(); i++) delete fileList[i];
-			fileList.clear();
-			longNameList.clear();
-		};
+		~CFileInfo(void);
 		char		orgname		[CROSS_LEN];
 		char		shortname	[DOS_NAMELENGTH_ASCII];
 		bool        isOverlayDir;
 		bool		isDir;
+		// orgname upper-cased is a name DOS holds with a space, listed with long file names off;
+		// shortname is the alias, listed with them on. The entry answers to both in both modes.
+		bool		spaced;
 		uint16_t		id = MAX_OPENDIRS;
 		Bitu		nextEntry;
 		Bitu		shortNr;
@@ -271,6 +278,7 @@ public:
 		// placed, and can then sort before the alias ahead of it: such a list is searched one
 		// alias at a time.
 		bool		longNameListSorted = true;
+		SpacedNames*	spacedNames = NULL;	// made by FindSpaced
 	};
 
 private:
@@ -281,6 +289,7 @@ private:
 	bool		RemoveTrailingDot	(char* shortname);
 	Bits		GetLongName		(CFileInfo* curDir, char* shortName);
 	bool		ShortNameBase		(const char* orgname, char* buffer, char*& name, Bits& len);
+	Bits		FindSpaced		(CFileInfo* curDir, const char* name);
 	void		CreateShortName		(CFileInfo* curDir, CFileInfo* info);
 	bool		ShortNameTaken		(CFileInfo* curDir, const char* shortname);
 	void		CreateAlias		(CFileInfo* curDir, CFileInfo* info, const char* tmpName, Bits len);
@@ -293,6 +302,8 @@ private:
 	bool		OpenDir			(CFileInfo* dir, const char* expand, uint16_t& id);
     char*       CreateEntry     (CFileInfo* dir, const char* name, const char* sname, bool is_directory, bool skipSort=false);
 	void		CopyEntry		(CFileInfo* dir, CFileInfo* from);
+	void		SortSearch		(CFileInfo* search);
+	void		WidenSearch		(uint16_t id);
 	uint16_t		GetFreeID		(CFileInfo* dir);
 	void		Clear			(void);
 	struct ReadIndex;
@@ -325,6 +336,7 @@ private:
 
 	char		label				[CROSS_LEN] = {};
 	bool		updatelabel = false;
+	char		foundAlias			[DOS_NAMELENGTH_ASCII] = {};	// SetResult's entry's, when it was listed by its name with a space
 };
 
 class DOS_Drive {
