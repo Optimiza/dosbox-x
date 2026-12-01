@@ -1441,6 +1441,16 @@ static void dyn_pop(DynReg * dynreg,bool checked=true) {
 		}
 		dyn_check_bool_exception_al();
 		gen_mov_host(&core_dyn.readdata,dynreg,decode.big_op?4:2);
+	} else if (use_dynamic_core_with_paging) {
+		// Do not commit the helper's result to a guest register until
+		// the page-fault check has succeeded. A caught fault returns zero.
+		if (decode.big_op) {
+			dyn_call_function_pagefault_check((void *)&mem_readd,"%Rd%Drd",DREG(STACK),DREG(STACK));
+		} else {
+			dyn_call_function_pagefault_check((void *)&mem_readw,"%Rd%Drd",DREG(STACK),DREG(STACK));
+		}
+		gen_dop_word(DOP_MOV,decode.big_op,dynreg,DREG(STACK));
+		gen_releasereg(DREG(STACK));
 	} else {
 		if (decode.big_op) {
 			dyn_call_function_pagefault_check((void *)&mem_readd,"%Rd%Drd",dynreg,DREG(STACK));
@@ -2740,6 +2750,11 @@ restart_prefix:
 			/* hinting NOPs */
 			case 0x19:case 0x1a:case 0x1b:case 0x1c:case 0x1d:case 0x1e:case 0x1f:
 				if (CPU_ArchitectureType<CPU_ARCHTYPE_PPROSLOW) goto illegalopcode;
+				dyn_get_modrm();	/* NOP Ev: decode the operand bytes, access nothing */
+				if (decode.modrm.mod<3) {
+					dyn_fill_ea(false);
+					gen_releasereg(DREG(EA));
+				}
 				break;
 			/* Short conditional jumps */
 			case 0x80:case 0x81:case 0x82:case 0x83:case 0x84:case 0x85:case 0x86:case 0x87:	
@@ -2986,7 +3001,8 @@ restart_prefix:
 		/* Mov seg,ev */
 		case 0x8e:
 			dyn_get_modrm();
-			if (GCC_UNLIKELY((SegNames)decode.modrm.reg==cs)) goto illegalopcode;
+			// MOV CS and segment registers 6/7 raise #UD
+			if (GCC_UNLIKELY((SegNames)decode.modrm.reg==cs || decode.modrm.reg>(unsigned int)gs)) goto illegalopcode;
 			dyn_mov_seg_ev();
 			break;
 		/* POP Ev */

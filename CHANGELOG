@@ -1,4 +1,65 @@
 Next version:
+  - [AI] CPU: a memory access through a null selector in DS, ES, FS or GS
+    in protected mode raises a General Protection fault, as on the CPU
+    (with "segment limits", the default). Before, the access went to
+    linear address 0 and up. Fixes Adobe Photoshop 4.0 and 4.01 under
+    Windows 3.1 with Win32s: its PSUT16.DLL calls InitTask with ES=0, and
+    without the fault InitTask returned 0, Photoshop exited while loading,
+    and Windows exited to DOS. (joncampbell123)
+  - [AI] Investigated: the April 1995 beta of WinDOOM (DOOM II for
+    Windows, WINDOOM.EXE, a Win32s program) crashing Windows 3.1 when it
+    is exited, through the Game menu's Exit or through DOOM's own Quit
+    Game. This is not a DOSBox-X bug: it happens the same way on a real PC
+    with a Sound Blaster 16 and Win32s 1.30. The beta never stops or closes
+    its sound output when it exits (its routine that calls waveOutReset
+    and waveOutClose is never called). Windows 95 closes a program's open
+    wave devices when it ends, but Win32s on Windows 3.1 does not: it frees
+    the program's memory, including the 16-bit selectors of its wave buffer
+    headers, while the Sound Blaster driver keeps playing those buffers. At
+    the next block interrupt the driver calls Win32s's WINMM16.DLL callback
+    with a freed header, which causes either "General Protection Fault in
+    module WINMM16.DLL at 0001:00A0" or, when Windows has already reused the
+    selector, memory corruption that ends in a black text-mode screen.
+    Without a sound card (sbtype=none) no wave device is left playing and
+    the game exits normally. (joncampbell123)
+  - [AI] Paging: a word or dword write that crosses a page boundary checks
+    both pages before it writes anything, so a page fault on either page
+    leaves memory unchanged as on the CPU. Before, the bytes on the first
+    page were already written when the second page faulted, and the
+    restarted instruction worked on half updated data. Windows XP's loader
+    relocated a DLL with ADD [mem],reg across a copy-on-write page this way,
+    which broke Windows Product Activation's integrity check: the first
+    boot stayed at "Please wait..." instead of showing the Welcome screen.
+    (joncampbell123)
+  - [AI] CPU: CMPXCHG sets all arithmetic flags (CF, PF, AF, SF, ZF, OF)
+    as CMP of the accumulator with the destination does, not only ZF, in
+    the normal, simple, full and dynamic_rec cores (dynamic_x86 already
+    did for its word and dword forms). (joncampbell123)
+  - [AI] CPU: RDMSR/WRMSR of an MSR the CPU does not have raises a
+    General Protection fault instead of Invalid Opcode (Invalid Opcode is
+    left for "enable msr=false"), and so do RDMSR/WRMSR outside ring 0.
+    MSRs of later CPUs than the CPU type emulated are handled like
+    undefined MSRs ("ignore undefined msr"). On a Pentium, writes to MSR
+    8Bh (microcode revision) are ignored and reads return 0: the Windows
+    XP/Server 2003 microcode update driver UPDATE.SYS writes it on any
+    Intel CPU without an exception handler, and Windows Server 2003 with
+    cputype=pentium stopped with STOP 0x7E. RDMSR 10h returns the time
+    stamp counter. (joncampbell123)
+  - [AI] DOS: the disk I/O delay ("hard drive data rate limit", "floppy
+    drive data rate limit") follows the MS-DOS disk buffers (BUFFERS=), as
+    MS-DOS caches disk data without SMARTDRV. Part of a sector is read or
+    written through a buffer and takes no disk time if the sector is
+    buffered, whole sectors are transferred directly, and dirty buffers are
+    written when reused, on close or commit and on disk reset. The new
+    [dos] setting "disk buffers" sets the number of buffers (-1, the
+    default, is 15, or 30 for DOS version 7 and later; 0 disables them).
+    Files created on a FAT drive image now also keep their name, as opened
+    files do. (joncampbell123)
+  - [AI] Sound Blaster: a DSP reset also resets the time constant used by the
+    SB/SB Pro playback commands (about 22KHz). It stayed 0, so a program
+    that played with command 14h before setting a rate got 3906Hz. Blood on
+    the Floor (1997) times such a block to find the IRQ and DMA channel and
+    said a Sound Blaster was required (issue #6839). (joncampbell123)
   - [AI] Added machine=svga_s3virgedx and machine=svga_s3virgegx, the S3
     ViRGE/DX (86C375) and ViRGE/GX (86C385). They are emulated like the
     ViRGE apart from their IDs: PCI ID 8A01h (CR2D/CR2E 8Ah/01h), CR6F
@@ -328,6 +389,8 @@ Next version:
   - [AI] Fixed RPC debugger agent to compile on Linux, added Linux support code.
     Add option to prompt or not prompt for a folder.
     (joncampbell123)
+  - Fixed code bug that only enabled EXEPACK handling for OSFREE builds.
+    EXEPACK handling works again. (joncampbell123)
   - Voodoo (OpenGL): Triangles and fast fills are now clipped to the clip
     rectangle. A screen smaller than the Voodoo mode (320x240 centred in a
     Voodoo Graphics 512x384 mode) was drawn across the whole mode.

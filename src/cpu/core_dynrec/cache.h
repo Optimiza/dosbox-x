@@ -144,6 +144,9 @@ public:
 
 	// the following functions will clean all cache blocks that are invalid now due to the write
 	void writeb(PhysPt addr,uint8_t val) override {
+		// ROM: drop the write, as the page handler it replaced does (and as dynamic_x86 does).
+		// Without this a write to a ROM page that holds compiled code went to the ROM image.
+		if (GCC_UNLIKELY(old_pagehandler->flags&PFLAG_HASROM)) return;
 		addr&=4095;
 		if (host_readb(hostmem+addr)==val) return;
 		host_writeb(hostmem+addr,val);
@@ -165,6 +168,9 @@ public:
 		InvalidateRange(addr,addr);
 	}
 	void writew(PhysPt addr,uint16_t val) override {
+		// ROM: drop the write, as the page handler it replaced does (and as dynamic_x86 does).
+		// Without this a write to a ROM page that holds compiled code went to the ROM image.
+		if (GCC_UNLIKELY(old_pagehandler->flags&PFLAG_HASROM)) return;
 		addr&=4095;
 		if (host_readw(hostmem+addr)==val) return;
 		host_writew(hostmem+addr,val);
@@ -191,6 +197,9 @@ public:
 		InvalidateRange(addr,addr+(Bitu)1);
 	}
 	void writed(PhysPt addr,uint32_t val) override {
+		// ROM: drop the write, as the page handler it replaced does (and as dynamic_x86 does).
+		// Without this a write to a ROM page that holds compiled code went to the ROM image.
+		if (GCC_UNLIKELY(old_pagehandler->flags&PFLAG_HASROM)) return;
 		addr&=4095;
 		if (host_readd(hostmem+addr)==val) return;
 		host_writed(hostmem+addr,val);
@@ -217,6 +226,9 @@ public:
 		InvalidateRange(addr,addr+(Bitu)3);
 	}
 	bool writeb_checked(PhysPt addr,uint8_t val) override {
+		// ROM: drop the write, as the page handler it replaced does (and as dynamic_x86 does).
+		// Without this a write to a ROM page that holds compiled code went to the ROM image.
+		if (GCC_UNLIKELY(old_pagehandler->flags&PFLAG_HASROM)) return false;
 		addr&=4095;
 		if (host_readb(hostmem+addr)==val) return false;
 		// see if there's code where we are writing to
@@ -246,6 +258,9 @@ public:
 		return false;
 	}
 	bool writew_checked(PhysPt addr,uint16_t val) override {
+		// ROM: drop the write, as the page handler it replaced does (and as dynamic_x86 does).
+		// Without this a write to a ROM page that holds compiled code went to the ROM image.
+		if (GCC_UNLIKELY(old_pagehandler->flags&PFLAG_HASROM)) return false;
 		addr&=4095;
 		if (host_readw(hostmem+addr)==val) return false;
 		// see if there's code where we are writing to
@@ -279,6 +294,9 @@ public:
 		return false;
 	}
 	bool writed_checked(PhysPt addr,uint32_t val) override {
+		// ROM: drop the write, as the page handler it replaced does (and as dynamic_x86 does).
+		// Without this a write to a ROM page that holds compiled code went to the ROM image.
+		if (GCC_UNLIKELY(old_pagehandler->flags&PFLAG_HASROM)) return false;
 		addr&=4095;
 		if (host_readd(hostmem+addr)==val) return false;
 		// see if there's code where we are writing to
@@ -662,7 +680,12 @@ static void cache_reset(void) {
 		link_blocks[1].cache.start=cache.pos;
 		link_blocks[1].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[1].cache.start);
 		dyn_return(BR_Link2,false);
-		cache.free_pages=nullptr;
+		/* release the free pages before making a new set, or every reset leaks CACHE_PAGES of them */
+		while (cache.free_pages) {
+			CodePageHandlerDynRec * npage=cache.free_pages->next;
+			delete cache.free_pages;
+			cache.free_pages=npage;
+		}
 		cache.last_page=nullptr;
 		cache.used_pages=nullptr;
 		/* Setup the code pages */

@@ -6145,7 +6145,8 @@ void GFX_Events() {
 #endif
                 SetPriority(sdl.priority.nofocus);
                 GFX_LosingFocus();
-                if( sdl.priority.nofocus != PRIORITY_LEVEL_PAUSE ) {
+                if (sdl.priority.nofocus != PRIORITY_LEVEL_PAUSE &&
+                    static_cast<Section_prop *>(control->GetSection("cpu"))->Get_bool("background throttle")) {
                     CPU_Enable_SkipAutoAdjust();
                 }
                 break;
@@ -6573,7 +6574,8 @@ void GFX_Events() {
                         SetPriority(sdl.priority.nofocus);
                         GFX_LosingFocus();
 
-                        if( sdl.priority.nofocus != PRIORITY_LEVEL_PAUSE ) {
+                        if (sdl.priority.nofocus != PRIORITY_LEVEL_PAUSE &&
+                            static_cast<Section_prop *>(control->GetSection("cpu"))->Get_bool("background throttle")) {
                             CPU_Enable_SkipAutoAdjust();
                         }
                     }

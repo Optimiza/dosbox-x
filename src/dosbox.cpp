@@ -3253,7 +3253,8 @@ void DOSBOX_SetupConfigSections(void) {
     Pbool->Set_help("Allow SYSENTER/SYSEXIT instructions. This option is only meaningful when is cputype=pentium_ii or higher.\n");
 
     Pbool = secprop->Add_bool("ignore undefined msr",Property::Changeable::Always,false);
-    Pbool->Set_help("Ignore RDMSR/WRMSR on undefined registers. Normally the CPU will fire an Invalid Opcode exception in that case.\n"
+    Pbool->Set_help("Ignore RDMSR/WRMSR on undefined registers, including those of later CPUs than the CPU type emulated.\n"
+            "Normally the CPU will fire a General Protection fault in that case.\n"
             "This option is off by default, enable if using software or drivers that assumes the presence of\n"
             "certain MSR registers without checking. If you are using certain versions of the 3dfx Glide drivers for MS-DOS\n"
             "you will need to set this to TRUE as 3dfx appears to have coded GLIDE2X.OVL to assume the presence\n"
@@ -3316,6 +3317,12 @@ void DOSBOX_SetupConfigSections(void) {
     Pint = secprop->Add_int("cycle emulation percentage adjust",Property::Changeable::Always,0);
     Pint->SetMinMax(-50,50);
     Pint->Set_help("The percentage adjustment for use with the \"Emulate CPU speed\" feature. Default is 0 (no adjustment), but you can adjust it (between -25% and 25%) if necessary.");
+
+    Pbool = secprop->Add_bool("background throttle",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("Reduce CPU cycles and suspend automatic cycle adjustment when DOSBox-X loses focus.\n"
+                    "Set to false to keep automatic cycle adjustment active in the background.\n"
+                    "Does not change window priority, pause behavior or Turbo mode.");
+    Pbool->SetBasic(true);
 
     Pbool = secprop->Add_bool("turbo",Property::Changeable::Always,false);
     Pbool->Set_help("Enables Turbo (Fast Forward) mode to speed up operations.");
@@ -4894,6 +4901,14 @@ void DOSBOX_SetupConfigSections(void) {
     Pbool = secprop->Add_bool("command shell flush keyboard buffer",Property::Changeable::WhenIdle,true);
     Pbool->Set_help("If set, the DOS shell (COMMAND.COM) will flush the keyboard buffer before executing a command, and will flush the keyboard buffer again when the command returns.\n"
             "The purpose of this option is to prevent the program from immediately acting on the Enter key you pressed to run it.");
+
+    Pint = secprop->Add_int("disk buffers",Property::Changeable::WhenIdle,-1);
+    Pint->SetMinMax(-1,99);
+    Pint->Set_help("Number of DOS disk buffers (as BUFFERS= in CONFIG.SYS) for the disk I/O delay of the DOS emulation\n"
+                   "(\"hard drive data rate limit\", \"floppy drive data rate limit\"). As in MS-DOS without SMARTDRV,\n"
+                   "a read or write of part of a sector goes through a buffer and takes no disk time if the sector is\n"
+                   "buffered, whole sectors are transferred directly, and dirty buffers are written when reused, on\n"
+                   "close or commit and on disk reset. -1 (default) is 15, or 30 for DOS version 7 and later; 0 disables the buffers.");
 
     Pint = secprop->Add_int("hard drive data rate limit",Property::Changeable::WhenIdle,-1);
     Pint->Set_help("Slow down (limit) hard disk throughput. This setting controls the limit in bytes/second.\n"

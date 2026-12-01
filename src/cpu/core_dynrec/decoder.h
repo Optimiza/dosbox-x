@@ -262,6 +262,9 @@ restart_prefix:
 
 				// hinting NOPs
 				case 0x19:case 0x1a:case 0x1b:case 0x1c:case 0x1d:case 0x1e:case 0x1f:
+					if (CPU_ArchitectureType<CPU_ARCHTYPE_PPROSLOW) goto illegalopcode;
+					dyn_get_modrm();	// NOP Ev: decode the operand bytes, access nothing
+					if (decode.modrm.mod<3) dyn_fill_ea(FC_ADDR,false);
 					break;
 
 				case 0x20:dyn_mov_from_crx();break;
@@ -415,7 +418,12 @@ restart_prefix:
 			break;
 
 		// move a value from memory or a 16bit register into a segment register
-		case 0x8e:dyn_mov_seg_ev();break;
+		case 0x8e:
+			dyn_get_modrm();
+			// MOV CS and segment registers 6/7 raise #UD
+			if (GCC_UNLIKELY(decode.modrm.reg==DRC_SEG_CS || decode.modrm.reg>DRC_SEG_GS)) goto illegalopcode;
+			dyn_mov_seg_ev();
+			break;
 
 		// 'pop []'
 		case 0x8f:dyn_pop_ev();break;
