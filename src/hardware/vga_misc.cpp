@@ -69,15 +69,24 @@ Bitu vga_read_p3da(Bitu port,Bitu iolen) {
 	vga.tandy.pcjr_flipflop=false;
 
 	// 3DAh (R):  Status Register
-	// bit   0  Horizontal or Vertical blanking
+	// bit   0  Display enable inactive (outside the active display, horizontally or vertically)
 	//       3  Vertical sync
+	//
+	// Bit 0 is the inverted display enable signal of the CRTC, not the blanking signal: it is set
+	// from the end of the active display in each line (horizontal display end) to the end of the
+	// line, which takes in the right border, the blanking, the retrace and the left border. In VGA
+	// mode 0Dh, for example, blanking ends two character clocks before the end of the line, and
+	// testing blanking made bit 0 read 0 there. Commander Keen 4-6 find the start of vertical
+	// blanking by reading 3DAh until the display ends and then several more times, all of which must
+	// still read 1: that short gap at the end of the last line made them miss it every frame, so
+	// they waited for their timeout and changed the start address and panning in mid-picture.
 
 	if (timeInFrame >= vga.draw.delay.vdend) {
-		retval |= 1; // vertical blanking
+		retval |= 1; // below the active display
 	} else {
 		const double timeInLine = fmod(timeInFrame,vga.draw.delay.htotal);
-		if (timeInLine >= vga.draw.delay.hblkstart && timeInLine <= vga.draw.delay.hblkend)
-			retval |= 1; // horizontal blanking
+		if (timeInLine >= vga.draw.delay.hdend)
+			retval |= 1; // after the active display in the line
 	}
 
 	if (timeInFrame >= vga.draw.delay.vrstart && timeInFrame <= vga.draw.delay.vrend)
@@ -185,9 +194,39 @@ static Bitu read_p3c2(Bitu port,Bitu iolen) {
 	uint8_t retval=0;
 
 	if (machine==MCH_EGA) retval = 0x0F;
-	else if (IS_VGA_ARCH) retval = 0x60;
+	else if (IS_VGA_ARCH) {
+		/* Bits 5-6: feature connector inputs. The ET4000 sets them both. The Tseng ET3000 BIOS reads them at POST:
+		 * with both set it uses the EGA switch setting (3C2h bit 4 with clock select 0-3) for an EGA/CGA monitor,
+		 * otherwise it sets the card up for a VGA monitor, which is what is emulated here. */
+		retval = (svgaCard == SVGA_TsengET3K) ? 0x00 : 0x60;
+		/* ET4000 data book: bits 5 and 6 read only with the KEY set */
+		if (svgaCard == SVGA_TsengET4K) {
+			extern bool Tseng_KeyUnlocked(void);
+			if (!Tseng_KeyUnlocked()) retval = 0x00;
+		}
+	}
 
-	if(IS_EGAVGA_ARCH) {
+	if (IS_VGA_ARCH && (svgaCard == SVGA_ATI || svgaCard == SVGA_TsengET4K || svgaCard == SVGA_TsengET3K)) {
+		extern bool ATI_SwitchSense(uint8_t &bit);
+		uint8_t bit = 0;
+		if (svgaCard == SVGA_ATI && ATI_SwitchSense(bit)) {
+			retval |= bit;
+		}
+		else {
+			/* The Tseng ET4000 BIOSes sense the monitor the same way at POST and set up mode 7 for a
+			 * monochrome monitor if the bit does not behave as it does with a color monitor. */
+			/* The ATI VGA Wonder BIOS senses the monitor at POST from bit 4 with the DAC comparator, the
+			 * way the IBM VGA BIOS does: with the PEL mask at 0 the whole screen shows DAC entry 0. A color
+			 * analog monitor loads all three guns so the bit reads 1 while R, G and B are below the
+			 * reference level (the BIOS tests 12h and 14h for "below", 2Dh for "above"). With nothing on
+			 * the analog connector (machine=svga_ati_egavgawonder: EGA monitor on the 9-pin connector)
+			 * the outputs are not terminated and come out at about twice the level. */
+			const RGBEntry &c = vga.dac.rgb[0];
+			const unsigned int m = (svgaCard == SVGA_ATI && atiCard == ATI_EGAVGAWonder) ? 2u : 1u;
+			if (c.red*m < 0x20u && c.green*m < 0x20u && c.blue*m < 0x20u) retval |= 0x10;
+		}
+	}
+	else if(IS_EGAVGA_ARCH) {
 		uint8_t setting = ~((!IS_VGA_ARCH && ega200)?0x08:0x09)/*bits are inverted*/;
 		const uint8_t bit = (vga.misc_output>>2)&3;
 		if (setting & (1 << bit)) retval |= 0x10;

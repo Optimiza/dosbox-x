@@ -854,6 +854,7 @@ extern SVGA_Driver svga;
 extern int enableCGASnow;
 
 void SVGA_Setup_S3Trio(void);
+void SVGA_Setup_ATI_EGA(void);
 void SVGA_Setup_TsengET4K(void);
 void SVGA_Setup_TsengET3K(void);
 void SVGA_Setup_ParadisePVGA1A(void);
@@ -873,6 +874,37 @@ void SetClock_S3(Bitu which,Bitu target);
 // Amount of video memory required for a mode, implemented in int10_modes.cpp
 Bitu VideoModeMemSize(Bitu mode);
 bool VGA_DetermineMode_IsDCGA(void);
+
+/* ATI VGA Wonder (vga_ati.cpp) */
+bool ATI_Packed4(void);
+bool ATI_4Color(void);
+bool ATI_WideCharClock(void);
+bool ATI_WidePlanar(void);
+bool ATI_HiColorHalfPixelRate(void);
+unsigned int ATI_PackedAddressShift(void);
+
+/* Tseng ET3000 (vga_tseng.cpp) */
+unsigned int ET3K_PackedAddressShift(void);
+bool ET3K_LinearCPU(void);
+bool ET3K_WidePlanar(void);
+bool ET3K_Interlaced(void);
+/* Tseng ET4000 6845 compatibility mode (vga_tseng.cpp) */
+bool ET4K_6845Active(void);
+bool ET4K_6845DoubleScan(void);
+uint8_t ET4K_6845ModeReg(void);
+uint8_t ET4K_6845ColorReg(void);
+Bitu ET4K_6845RowAdd(void);
+bool ET4K_6845HercPage2(void);
+bool ET4K_6845CrtcWrite(Bitu reg,Bitu val);
+bool ET4K_6845CrtcRead(Bitu reg,Bitu &val);
+void ET4K_6845Refresh(void);
+bool ET4K_6845GetTiming(Bitu &htotal,Bitu &hdend,Bitu &hbstart,Bitu &hbend,Bitu &hrstart,Bitu &hrend,
+	Bitu &vtotal,Bitu &vdend,Bitu &vbstart,Bitu &vbend,Bitu &vrstart,Bitu &vrend,Bitu &clock,Bitu &oscclock);
+
+/* SVGA chipsets that fetch 8 bytes per CRTC address in packed modes, or 16 pixels per character in planar modes */
+static inline unsigned int SVGA_PackedAddressShift(void) { return ATI_PackedAddressShift() + ET3K_PackedAddressShift(); }
+static inline bool SVGA_WidePlanar(void) { return ATI_WidePlanar() || ET3K_WidePlanar(); }
+bool Mach8_DisplayActive(void);
 void VGA_DetermineMode_StandardVGA(void);
 void VGA_DetermineMode_S3(void);
 

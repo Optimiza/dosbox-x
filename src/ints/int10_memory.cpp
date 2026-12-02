@@ -17,6 +17,8 @@
  */
 
 
+#include <string.h>
+
 #include "dosbox.h"
 #include "logging.h"
 #include "mem.h"
@@ -159,8 +161,22 @@ void INT10_ReloadFont(void) {
 		if (IS_EGA_ARCH && svgaCard == SVGA_None) map = 0x80;
 		INT10_LoadFont(Real2Phys(int10.rom.font_19), false, 256, 0, map, 19);
 		break;
+	case 9: /* Tseng ET4000 BIOS mode 22h (132x44): the 8x8 font with a blank ninth row */
+		if (svgaCard != SVGA_TsengET4K) goto font16; /* other 9-line modes: 8x16 as before */
+		INT10_LoadFont(Real2Phys(int10.rom.font_8_first),false,256,0,map,8);
+		IO_Write(0x3c4,0x02);IO_Write(0x3c5,0x04); // plane 2
+		IO_Write(0x3c4,0x04);IO_Write(0x3c5,0x07); // odd/even off
+		IO_Write(0x3ce,0x05);IO_Write(0x3cf,0x00);
+		IO_Write(0x3ce,0x06);IO_Write(0x3cf,0x04); // A0000-AFFFF
+		for (unsigned int i=0;i < 256;i++) mem_writeb(PhysMake(0xa000,(uint16_t)(i*32u+8u)),0);
+		IO_Write(0x3c4,0x02);IO_Write(0x3c5,0x03);
+		IO_Write(0x3c4,0x04);IO_Write(0x3c5,0x03);
+		IO_Write(0x3ce,0x05);IO_Write(0x3cf,0x10);
+		IO_Write(0x3ce,0x06);IO_Write(0x3cf,0x0e);
+		break;
 	case 16:
 	default:
+	font16:
 		if (IS_VGA_ARCH && svgaCard==SVGA_None) map=0x80;
 		INT10_LoadFont(Real2Phys(int10.rom.font_16),false,256,0,map,16);
 		break;
@@ -286,6 +302,9 @@ void INT10_SetupRomMemory(void) {
 		// entry point
 		phys_writeb(rom_base+3+CALLBACK_WriteInstr(rom_base+3,VGA_ROM_BIOS_ENTRY_cb),0xCB); // Callback instruction, RETF
 
+		// machine=svga_ati_egavgawonder without the ATI ROM BIOS: EGA emulation with the ATI ROM signature
+		const bool ati_ega = (machine == MCH_EGA && atiCard == ATI_EGAVGAWonder);
+
 		// VGA BIOS copyright
 		if (IS_VGA_ARCH) {
 			if (svgaCard == SVGA_ATI)
@@ -293,8 +312,21 @@ void INT10_SetupRomMemory(void) {
 			else
 				phys_writes(rom_base+0x1e, "IBM compatible VGA BIOS", 24/*length of string+NUL*/);
 		}
+		else if (ati_ega) {
+			phys_writes(rom_base+0x1e, "IBM", 4/*length of string+NUL*/);
+		}
 		else {
 			phys_writes(rom_base+0x1e, "IBM compatible EGA BIOS", 24);
+		}
+
+		if (ati_ega) {
+			/* the ATI VGA Wonder V3 BIOS header, see the SVGA_ATI case below */
+			phys_writew(rom_base+0x10, 0x1CE);
+			phys_writes(rom_base+0x31, "761295520", 9);
+			phys_writes(rom_base+0x40, "31", 2);
+			phys_writeb(rom_base+0x42,0x01);
+			phys_writeb(rom_base+0x43,0x31);
+			phys_writeb(rom_base+0x44,0x41);
 		}
 
 		if (IS_VGA_ARCH) {
@@ -312,8 +344,14 @@ void INT10_SetupRomMemory(void) {
 				case SVGA_TsengET4K:
 				case SVGA_TsengET3K:
 					if(!VGA_BIOS_use_rom) {
-						// Tseng ROM signature
-						phys_writes(rom_base+0x0075, " Tseng ", 8);
+						/* Tseng ROM signature, at the same place as in the Tseng BIOSes. Tseng TVDIAG shows the 15 bytes
+						 * at C000:008Fh as the BIOS version, and "Translation ROM: Present" if C000:009Dh is 'X' (all
+						 * Tseng ET3000/ET4000 BIOS images here end the version with X). The ET4000 version is the one
+						 * the mode tables in vga_tseng.cpp come from, the ET3000 version is the ET3000 BIOS image. */
+						const char *sig = (svgaCard == SVGA_TsengET4K) ?
+							" * Copyright(c)1988 Tseng Laboratories, Inc. 04/07/93 V8.01X" :
+							" * Copyright(c)1988 Tseng Laboratories, Inc. 02/23/89 V8.00X";
+						phys_writes(rom_base+0x0062, sig, (Bitu)strlen(sig));
 					}
 					break;
 				case SVGA_ParadisePVGA1A:
@@ -347,20 +385,28 @@ void INT10_SetupRomMemory(void) {
 						case ATI_EGAVGAWonder: // ATI 18800 EGA/VGA Wonder
 							phys_writeb(rom_base+0x43,0x31); // NTS: the 18800-1 uses code 0x32 according to WHATVGA
 							break;
-						case ATI_VGAWonder: // ATI 28800-1 VGA Wonder
-							phys_writeb(rom_base+0x43,0x32); // NTS: 28800-2 is 0x33, what is 28800-1?
+						case ATI_VGAWonder: // ATI 18800 VGA Wonder (V3)
+							phys_writeb(rom_base+0x42,0x01); // 16-bit board
+							phys_writeb(rom_base+0x43,0x31); // '1' = 18800 (V3), as the VGA Wonder V3 BIOS has it
+							phys_writeb(rom_base+0x44,0x41); // no 70Hz modes, no 8514/A hardware on board
 							break;
-						case ATI_VGAWonderPlus: // ATI 28800-2 VGA Wonder+
-							phys_writeb(rom_base+0x43,0x33);
+						case ATI_VGAWonderPlus: // ATI 28800-2 VGA Wonder+ (V6)
+							phys_writeb(rom_base+0x42,0x01); // 16-bit board
+							phys_writeb(rom_base+0x43,0x33); // '3' = 28800-2
+							phys_writeb(rom_base+0x44,0x41); // no 70Hz modes, no 8514/A hardware on board
 							break;
-						case ATI_VGAWonderXL: // ATI 28800-4 VGA WonderXL
-							phys_writeb(rom_base+0x43,0x34);
+						case ATI_VGAWonderXL:   // ATI 28800-5 VGA Wonder XL
+						case ATI_VGAWonderXL24: // ATI 28800-6 VGA Wonder XL24
+							/* Both ATI VGA Wonder XL and XL24 BIOS images have '5' (28800-5) here, the
+							 * 28800-6 is told apart by the chip revision in extended register AAh */
+							phys_writeb(rom_base+0x42,0x11); // 16-bit board, clock chip
+							phys_writeb(rom_base+0x43,0x35); // '5' = 28800-5
+							phys_writeb(rom_base+0x44,0x41); // no 70Hz modes, no 8514/A hardware on board
 							break;
-						case ATI_VGAWonderXL24: // ATI 28800-6 VGA Wonder
-							phys_writeb(rom_base+0x43,0x35);
-							break;
-						case ATI_Mach8: // ATI 38800-1
-							phys_writeb(rom_base+0x43,0x38); // FIXME: GUESS because '8' might make sense for Mach8, I dunno
+						case ATI_Mach8: // ATI Graphics Ultra: 28800-4 VGA + 38800-1 Mach8
+							phys_writeb(rom_base+0x42,0x11); // 16-bit board, clock chip
+							phys_writeb(rom_base+0x43,0x34); // '4' = 28800-4, as in the ATI Graphics Ultra BIOS
+							phys_writeb(rom_base+0x44,0x01); // bit 6 clear: 8514/A hardware (Mach8) on board
 							break;
 						case ATI_Mach32: // ATI 68800-3
 							phys_writeb(rom_base+0x43,0x61);
@@ -493,6 +539,12 @@ void INT10_SetupRomMemory(void) {
 	if (IS_EGAVGA_ARCH) {
 		int10.rom.video_parameter_table=RealMake(0xC000,int10.rom.used);
 		int10.rom.used+=INT10_SetupVideoParameterTable(rom_base+int10.rom.used);
+
+		if (IS_VGA_ARCH && svgaCard == SVGA_ATI) {
+			/* ATI extended mode tables, for INT 10h AX=12xxh BX=5506h */
+			extern Bitu ATI_WriteModeTables(PhysPt base,RealPt rbase);
+			int10.rom.used+=ATI_WriteModeTables(rom_base+int10.rom.used,RealMake(0xC000,int10.rom.used));
+		}
 
 		if (IS_VGA_ARCH) {
 			int10.rom.video_dcc_table=RealMake(0xC000,int10.rom.used);

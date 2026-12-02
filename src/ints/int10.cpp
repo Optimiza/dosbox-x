@@ -24,6 +24,7 @@
 #include "mem.h"
 #include "menu.h"
 #include "callback.h"
+#include "pic.h"
 #include "regs.h"
 #include "inout.h"
 #include "int10.h"
@@ -61,6 +62,106 @@ extern bool colorChanged, justChanged;
 extern bool ttf_dosv;
 void ttf_reset(void);
 #endif
+/* Tseng ET4000 6845 compatibility. With the BDA 0487h bit 4 set, the Tseng BIOS passes INT 10h on to INT 42h, the
+ * system BIOS's own CGA/MDA video functions at F000:F065 (the ET4000 V8.01X BIOS at C000:10C5h), which set the CGA
+ * and MDA modes on the ET4000 6845 compatibility registers (Tseng TVDIAG "Set CGA mode", "Set MDA mode": it sets up
+ * the ET4000, then the BDA bit and calls INT 10h function 00h). This is that system BIOS part, for DOSBox-X's own
+ * BIOS and, at F000:F065, for the Tseng ROM images: functions 00h, 01h and 0Bh here, 02h-0Fh and 13h the usual
+ * ones (the text and the CGA graphics modes are in CGA memory layout), the others are not in a CGA/MDA BIOS. The
+ * equipment word (0410h bits 4-5) selects CGA or MDA, as in the IBM BIOS. */
+static bool INT10_Tseng6845_BIOSActive(void) {
+	return IS_VGA_ARCH && svgaCard == SVGA_TsengET4K && (real_readb(BIOSMEM_SEG,BIOSMEM_VIDEO_CTL) & 0x10u);
+}
+
+static void INT10_Tseng6845_SetMode(uint8_t mode) {
+	/* the IBM PC/AT BIOS video parameter table (INT 1Dh): 40x25, 80x25, graphics, monochrome */
+	static const uint8_t params[4][16] = {
+		{ 0x38,0x28,0x2D,0x0A,0x1F,0x06,0x19,0x1C,0x02,0x07,0x06,0x07,0x00,0x00,0x00,0x00 },
+		{ 0x71,0x50,0x5A,0x0A,0x1F,0x06,0x19,0x1C,0x02,0x07,0x06,0x07,0x00,0x00,0x00,0x00 },
+		{ 0x38,0x28,0x2D,0x0A,0x7F,0x06,0x64,0x70,0x02,0x01,0x06,0x07,0x00,0x00,0x00,0x00 },
+		{ 0x61,0x50,0x52,0x0F,0x19,0x06,0x19,0x19,0x02,0x0D,0x0B,0x0C,0x00,0x00,0x00,0x00 } };
+	static const uint8_t modereg[8] = { 0x2C,0x28,0x2D,0x29,0x2A,0x2E,0x1E,0x29 };
+	const bool noclear = (mode & 0x80u) != 0;
+	const bool mono = (real_readw(BIOSMEM_SEG,BIOSMEM_INITIAL_MODE) & 0x30u) == 0x30u;
+	mode &= 0x7fu;
+	if (mono) mode = 7;
+	else if (mode > 6) mode = 3;
+
+	const uint16_t crtc = mono ? 0x3b4 : 0x3d4;
+	const uint8_t *p = params[mono ? 3 : ((mode >= 4) ? 2 : ((mode >= 2) ? 1 : 0))];
+
+	IO_Write(crtc+4u,modereg[mode] & 0x37u); /* video off */
+	for (unsigned int i=0;i < 16;i++) {
+		IO_Write(crtc,(uint8_t)i);
+		IO_Write(crtc+1u,p[i]);
+	}
+
+	if (!noclear) {
+		const uint16_t seg = mono ? 0xB000 : 0xB800;
+		const uint16_t fill = (mode >= 4 && mode <= 6) ? 0x0000 : 0x0720;
+		const unsigned int words = mono ? 0x800u : 0x2000u;
+		for (unsigned int i=0;i < words;i++) real_writew(seg,(uint16_t)(i*2u),fill);
+	}
+
+	const uint8_t cols = (mode == 0 || mode == 1 || mode == 4 || mode == 5) ? 40 : 80;
+	const uint8_t pal = (mode == 6) ? 0x3f : 0x30;
+	real_writeb(BIOSMEM_SEG,BIOSMEM_CURRENT_MODE,mode);
+	real_writew(BIOSMEM_SEG,BIOSMEM_NB_COLS,cols);
+	real_writew(BIOSMEM_SEG,BIOSMEM_PAGE_SIZE,(mode >= 4 && mode <= 6) ? 0x4000 : ((cols == 40) ? 0x800 : 0x1000));
+	real_writew(BIOSMEM_SEG,BIOSMEM_CURRENT_START,0);
+	for (unsigned int i=0;i < 8;i++) real_writew(BIOSMEM_SEG,BIOSMEM_CURSOR_POS+i*2u,0);
+	real_writew(BIOSMEM_SEG,BIOSMEM_CURSOR_TYPE,(uint16_t)((p[10] << 8u) | p[11]));
+	real_writeb(BIOSMEM_SEG,BIOSMEM_CURRENT_PAGE,0);
+	real_writew(BIOSMEM_SEG,BIOSMEM_CRTC_ADDRESS,crtc);
+	real_writeb(BIOSMEM_SEG,BIOSMEM_CURRENT_MSR,modereg[mode]);
+	real_writeb(BIOSMEM_SEG,BIOSMEM_CURRENT_PAL,pal);
+	real_writeb(BIOSMEM_SEG,BIOSMEM_NB_ROWS,24);
+	real_writeb(BIOSMEM_SEG,BIOSMEM_CHAR_HEIGHT,mono ? 14 : 8);
+
+	if (!mono) IO_Write(0x3d9,pal);
+	IO_Write(crtc+4u,modereg[mode]); /* video on */
+	INT10_SetCurMode();
+}
+
+/* true: done (or not a function of the CGA/MDA BIOS), false: the usual INT 10h function */
+static bool INT10_Tseng6845_Handler(void) {
+	if (!INT10_Tseng6845_BIOSActive()) return false;
+	switch (reg_ah) {
+		case 0x00:
+			INT10_Tseng6845_SetMode(reg_al);
+			return true;
+		case 0x01: { /* cursor shape: the 6845 values, no EGA/VGA cursor emulation */
+			const uint16_t crtc = real_readw(BIOSMEM_SEG,BIOSMEM_CRTC_ADDRESS);
+			real_writew(BIOSMEM_SEG,BIOSMEM_CURSOR_TYPE,reg_cx);
+			IO_Write(crtc,0x0a); IO_Write(crtc+1u,reg_ch);
+			IO_Write(crtc,0x0b); IO_Write(crtc+1u,reg_cl);
+			return true;
+		}
+		case 0x0B: { /* CGA color select register 3D9h */
+			uint8_t pal = real_readb(BIOSMEM_SEG,BIOSMEM_CURRENT_PAL);
+			if (reg_bh == 0) pal = (uint8_t)((pal & 0xe0u) | (reg_bl & 0x1fu));
+			else pal = (uint8_t)((pal & 0xdfu) | ((reg_bl & 1u) << 5u));
+			real_writeb(BIOSMEM_SEG,BIOSMEM_CURRENT_PAL,pal);
+			if (real_readw(BIOSMEM_SEG,BIOSMEM_CRTC_ADDRESS) == 0x3d4) IO_Write(0x3d9,pal);
+			return true;
+		}
+		case 0x13:
+			return false;
+		default:
+			return reg_ah > 0x0f;
+	}
+}
+
+Bitu INT10_Handler(void);
+
+/* F000:F065 for the Tseng ROM images (INT 42h) */
+static Bitu INT10_Tseng6845_SystemBIOS(void) {
+	if (INT10_Tseng6845_Handler()) return CBRET_NONE;
+	if (INT10_Tseng6845_BIOSActive()) return INT10_Handler();
+	reg_ax = 0; /* as the dummy IBM BIOS stub */
+	return CBRET_NONE;
+}
+
 Bitu INT10_Handler(void) {
 	// NTS: We do have to check the "current video mode" from the BIOS data area every call.
 	//      Some OSes like Windows 95 rely on overwriting the "current video mode" byte in
@@ -70,6 +171,9 @@ Bitu INT10_Handler(void) {
 	if(IS_DOSV && DOSV_CheckCJKVideoMode() && reg_ah != 0x03) DOSV_OffCursor();
 	else if(J3_IsJapanese()) J3_OffCursor();
 	INT10_SetCurMode();
+
+	/* Tseng ET4000 6845 compatibility: the system BIOS CGA/MDA functions */
+	if (INT10_Tseng6845_Handler()) return CBRET_NONE;
 
 	switch (reg_ah) {
 	case 0x00:								/* Set VideoMode */
@@ -142,6 +246,14 @@ Bitu INT10_Handler(void) {
 		break;
 	case 0x05:								/* Set Active Page */
 		if ((reg_al & 0x80) && IS_TANDY_ARCH) {
+			if (machine==MCH_PCJR) {
+				/* The IBM PCjr BIOS waits for vertical retrace (3DAh bit 3) before it reads or
+				 * writes the CRT/CPU page register, so that a page flip takes effect between
+				 * frames. Programs that flip pages this way (The Train: Escape to Normandy)
+				 * rely on it. The Tandy 1000 BIOSes (01.02.00, 02.00) write 3DFh at once. */
+				const pic_tickindex_t start=PIC_FullIndex();
+				while (!(IO_ReadB(0x3da) & 8) && (PIC_FullIndex()-start) < 50) CALLBACK_Idle();
+			}
 			uint8_t crtcpu=real_readb(BIOSMEM_SEG, BIOSMEM_CRTCPU_PAGE);
 			switch (reg_al) {
 			case 0x80:
@@ -474,24 +586,43 @@ graphics_chars:
 			if (reg_bl > 6) break;
 
 			switch (reg_bl) {
-				case 0x02: /*get status*/
-					reg_al = 0x08/*enhanced features enabled*/ | (2/*multisync monitor*/ << 5u);
-					break;
+				case 0x02: { /*get status*/
+					/* bits 7-5: monitor type from the ATI monitor type in extended register BBh */
+					IO_Write(0x1CE,0xBB);
+					const unsigned int t = IO_Read(0x1CF) & 0x0Fu;
+					unsigned int m;
+					switch (t) {
+						case 0: m = 6; break; /* EGA */
+						case 1: m = 0; break; /* PS/2 mono */
+						case 2: m = 5; break; /* TTL mono */
+						case 3: m = 1; break; /* PS/2 color */
+						case 4: m = 4; break; /* RGB */
+						default: m = 2; break; /* multisync and others */
+					}
+					reg_al = (uint8_t)(0x08/*enhanced features enabled*/ | (m << 5u));
+					} break;
 				case 0x06: { /*get mode table*/
-					unsigned char video_mode = reg_al;
-					/* entry: AL = video mode
-					 * exit:  If mode valid: ES:BP = pointer to parameter table (ATI mode table), ES:SI = pointer to parameter table supplement
-					 *        If mode invalid: ES and BP unchanged, SI unchanged
-					 *
-					 * Also DI == 0? [http://hackipedia.org/browse.cgi/Computer/Platform/PC%2c%20IBM%20compatible/Video/VGA/SVGA/ATI%2c%20Array%20Technology%20Inc/ATI%20Mach64%20BIOS%20Kit%20Technical%20Reference%20Manuals%20PN%20BIO%2dC012XX1%2d05%20%281994%29%20v5%2epdf] */
-					/* FIXME! Need to return pointers to REAL table data!
-					 *        This satisfies WHATVGA for now which only cares that this interrupt call signals the mode exists,
-					 *        although the video mode info it shows is understandably weird and wacky. */
-					/* TODO: Scan an actual parameter table, including one that includes the vendor specific INT 10h modes for SVGA, here */
+					/* entry: AL = video mode, BP = FFFFh, SI = 0
+					 * exit:  ES:BP = mode parameter table (VGA video parameter table format), BP = FFFFh if the mode
+					 *        does not exist. WHATVGA uses this call to find out whether a mode exists, standard VGA
+					 *        modes included, before setting it. */
+					const unsigned char video_mode = reg_al & 0x7Fu;
+					RealPt t = 0;
+					extern RealPt ATI_GetModeTable(Bitu mode);
+					extern RealPt INT10_GetVideoParameterTableEntry(Bitu mode);
+					extern bool INT10_ModeExists(Bitu mode);
+
 					LOG(LOG_INT10,LOG_DEBUG)("ATI VGA INT 12h Get Mode Table for mode 0x%2x",video_mode);
-					if ((video_mode >= 0 && video_mode <= 7) || (video_mode >= 13 && video_mode <= 19)) {//standard VGA for now!
-						SegSet16(es,0xABCD);
-						reg_bp = 0x1234;
+					if (INT10_ModeExists(video_mode)) {
+						t = ATI_GetModeTable(video_mode);
+						if (t == 0) t = INT10_GetVideoParameterTableEntry(video_mode);
+					}
+					if (t != 0) {
+						SegSet16(es,RealSeg(t));
+						reg_bp = RealOff(t);
+					}
+					else {
+						reg_bp = 0xFFFF;
 					}
 					} break;
 				case 0x00: /*disable enhanced features*/
@@ -503,6 +634,7 @@ graphics_chars:
 					LOG(LOG_INT10,LOG_DEBUG)("Unhandled ATI VGA INT 12h function: AX=%04x BX=%04x",reg_ax,reg_bx);
 					break;
 			}
+			break; /* not one of the standard AH=12h calls below */
 		}
 
 		switch (reg_bl) {
@@ -1856,13 +1988,22 @@ void INT10_Startup(Section *sec) {
 	/* If machine=vgaonly, make a dummy stub routine at 0xF000:0xF065 if the user is using the stock IBM VGA ROM BIOS.
 	 * It calls INT 42h for unknown functions. INT 42h is NOT the previous INT 10h handler but is a hardcoded address
 	 * specific to VGA-based IBM PCs of the time period. */
-	if (IS_VGA_ARCH && svgaCard == SVGA_None && VGA_BIOS_use_rom) {
+	/* The ATI VGA Wonder BIOS does the same (it points INT 42h at F000:F065 when it takes over INT 10h). */
+	if (IS_VGA_ARCH && (svgaCard == SVGA_None || svgaCard == SVGA_ATI) && VGA_BIOS_use_rom) {
 		LOG(LOG_MISC,LOG_DEBUG)("Creating dummy IBM BIOS INT 10h stub for VGA BIOS ROM image at F000:F065");
 		// TODO: This may have to identify the ROM image by file name in case other ROM images have other
 		//       specific requirements or hardcoded addresses.
 		PhysPt base = ROMBIOS_GetMemory(3,"IBM BIOS dummy INT 10h stub for VGA BIOS",/*align*/1,0xFF065); /* 0xF000:0xF065 */
 		phys_writew(base+0,0xC031);		// XOR AX,AX
 		phys_writeb(base+2,0xCF);		// IRET
+	}
+	/* The Tseng ET4000 BIOS points INT 42h at F000:F065 too, it passes INT 10h there for the CGA/MDA modes of the
+	 * 6845 compatibility mode (INT10_Tseng6845_Handler) */
+	else if (IS_VGA_ARCH && svgaCard == SVGA_TsengET4K && VGA_BIOS_use_rom) {
+		LOG(LOG_MISC,LOG_DEBUG)("Creating system BIOS CGA/MDA INT 10h for the Tseng VGA BIOS ROM image at F000:F065");
+		PhysPt base = ROMBIOS_GetMemory(5,"system BIOS CGA/MDA INT 10h for the Tseng VGA BIOS",/*align*/1,0xFF065); /* 0xF000:0xF065 */
+		const Bitu cb = CALLBACK_Allocate();
+		CALLBACK_Setup(cb,&INT10_Tseng6845_SystemBIOS,CB_IRET,base,"Tseng 6845 system BIOS INT 10h");
 	}
 
         /* NTS: Uh, this does seem bass-ackwards... INT 10h making the VGA BIOS appear. Can we refactor this a bit? */

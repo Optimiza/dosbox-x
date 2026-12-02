@@ -11415,7 +11415,10 @@ startfunction:
                 }
                 break;
             case MCH_EGA:
-                card = "IBM Enhanced Graphics Adapter";
+                if (atiCard == ATI_EGAVGAWonder)
+                    card = "ATI EGA/VGA Wonder (EGA mode)";
+                else
+                    card = "IBM Enhanced Graphics Adapter";
                 break;
             case MCH_PCJR:
                 card = "PCjr Graphics Adapter";

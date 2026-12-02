@@ -18,6 +18,7 @@
 
 
 #include <string.h>
+#include <vector>
 #include "dosbox.h"
 #include "inout.h"
 #include "logging.h"
@@ -378,6 +379,35 @@ Bitu XGA_Read_Multifunc() {
 }
 
 
+/* ERR_TERM as written (not in XGAStatus, to keep the save state layout) */
+static uint16_t xga_errterm_raw = 0;
+
+/* Memory the 8514 compatible engine draws into: the VGA memory, or the ATI Mach8's own memory (vga_mach8.cpp) */
+static uint8_t *xga_mem_base = NULL;
+static uint32_t xga_mem_size = 0;
+
+void XGA_SetMemory(uint8_t *base,uint32_t size) {
+	xga_mem_base = base;
+	xga_mem_size = size;
+}
+
+static inline uint8_t *XGA_Mem(void) {
+	return xga_mem_base ? xga_mem_base : vga.mem.linear;
+}
+
+static inline uint32_t XGA_MemSize(void) {
+	return xga_mem_base ? xga_mem_size : (uint32_t)vga.mem.memsize;
+}
+
+/* RD_MASK as used to pick the source plane(s). On the 8514/A (ATI Mach8) RD_MASK bit n+1 selects plane n (bit 0
+ * plane 7): Windows 3.1's 8514.DRV writes its glyph and cursor images with WRT_MASK = 01h and draws them with
+ * RD_MASK = 02h. The S3 uses RD_MASK as is. */
+static inline uint32_t XGA_ReadMask(void) {
+	if (xga_mem_base != NULL && XGA_COLOR_MODE == M_LIN8)
+		return ((xga.readmask & 0xFEu) >> 1u) | ((xga.readmask & 0x01u) << 7u);
+	return xga.readmask;
+}
+
 void XGA_DrawPoint(Bitu x, Bitu y, Bitu c) {
 	if(!(xga.curcommand & 0x1)) return;
 	if(!(xga.curcommand & 0x10)) return;
@@ -388,6 +418,8 @@ void XGA_DrawPoint(Bitu x, Bitu y, Bitu c) {
 	if(y > xga.scissors.y2) return;
 
 	uint32_t memaddr = (uint32_t)((y * XGA_SCREEN_WIDTH) + x);
+	uint8_t * const mem = XGA_Mem();
+	const uint32_t memsize = XGA_MemSize();
 	/* Need to zero out all unused bits in modes that have any (15-bit or "32"-bit -- the last
 	   one is actually 24-bit. Without this step there may be some graphics corruption (mainly,
 	   during windows dragging. */
@@ -395,25 +427,31 @@ void XGA_DrawPoint(Bitu x, Bitu y, Bitu c) {
 		case M_LIN4:
 			{
 				uint8_t shf = ((memaddr^1u)&1u)*4u;
-				if (GCC_UNLIKELY((memaddr/2) >= vga.mem.memsize)) break;
-				vga.mem.linear[memaddr/2] = (vga.mem.linear[memaddr/2] & (0xF0 >> shf)) + ((c&0xF) << shf);
+				if (GCC_UNLIKELY((memaddr/2) >= memsize)) break;
+				mem[memaddr/2] = (mem[memaddr/2] & (0xF0 >> shf)) + ((c&0xF) << shf);
 			}
 			break;
 		case M_LIN8:
-			if (GCC_UNLIKELY(memaddr >= vga.mem.memsize)) break;
-			vga.mem.linear[memaddr] = (uint8_t)c;
+			if (GCC_UNLIKELY(memaddr >= memsize)) break;
+			/* 8514/A (ATI Mach8): planes not set in WRT_MASK are not modified. Windows 3.1's 8514.DRV keeps eight
+			 * 1-bit glyph images in the eight planes of its off-screen font cache. Not applied on the S3, where it
+			 * has not been checked against the drivers (the engine state starts with WRT_MASK = 0). */
+			if (xga_mem_base != NULL)
+				mem[memaddr] = (uint8_t)((mem[memaddr] & ~xga.writemask) | (c & xga.writemask));
+			else
+				mem[memaddr] = (uint8_t)c;
 			break;
 		case M_LIN15:
-			if (GCC_UNLIKELY(memaddr*2 >= vga.mem.memsize)) break;
-			((uint16_t*)(vga.mem.linear))[memaddr] = (uint16_t)(c&0x7fff);
+			if (GCC_UNLIKELY(memaddr*2 >= memsize)) break;
+			((uint16_t*)(mem))[memaddr] = (uint16_t)(c&0x7fff);
 			break;
 		case M_LIN16:
-			if (GCC_UNLIKELY(memaddr*2 >= vga.mem.memsize)) break;
-			((uint16_t*)(vga.mem.linear))[memaddr] = (uint16_t)(c&0xffff);
+			if (GCC_UNLIKELY(memaddr*2 >= memsize)) break;
+			((uint16_t*)(mem))[memaddr] = (uint16_t)(c&0xffff);
 			break;
 		case M_LIN32:
-			if (GCC_UNLIKELY(memaddr*4 >= vga.mem.memsize)) break;
-			((uint32_t*)(vga.mem.linear))[memaddr] = (uint32_t)c;
+			if (GCC_UNLIKELY(memaddr*4 >= memsize)) break;
+			((uint32_t*)(mem))[memaddr] = (uint32_t)c;
 			break;
 		default:
 			break;
@@ -439,21 +477,23 @@ Bitu XGA_PointMask() {
 
 Bitu XGA_GetPoint(Bitu x, Bitu y) {
 	uint32_t memaddr = (uint32_t)((y * XGA_SCREEN_WIDTH) + x);
+	const uint8_t * const mem = XGA_Mem();
+	const uint32_t memsize = XGA_MemSize();
 
 	switch(XGA_COLOR_MODE) {
 		case M_LIN4:
-			if (GCC_UNLIKELY((memaddr/2) >= vga.mem.memsize)) break;
-			return (vga.mem.linear[memaddr/2] >> (((memaddr&1)^1)*4)) & 0xF;
+			if (GCC_UNLIKELY((memaddr/2) >= memsize)) break;
+			return (mem[memaddr/2] >> (((memaddr&1)^1)*4)) & 0xF;
 		case M_LIN8:
-			if (GCC_UNLIKELY(memaddr >= vga.mem.memsize)) break;
-			return vga.mem.linear[memaddr];
+			if (GCC_UNLIKELY(memaddr >= memsize)) break;
+			return mem[memaddr];
 		case M_LIN15:
 		case M_LIN16:
-			if (GCC_UNLIKELY(memaddr*2 >= vga.mem.memsize)) break;
-			return ((uint16_t*)(vga.mem.linear))[memaddr];
+			if (GCC_UNLIKELY(memaddr*2 >= memsize)) break;
+			return ((uint16_t*)(mem))[memaddr];
 		case M_LIN32:
-			if (GCC_UNLIKELY(memaddr*4 >= vga.mem.memsize)) break;
-			return ((uint32_t*)(vga.mem.linear))[memaddr];
+			if (GCC_UNLIKELY(memaddr*4 >= memsize)) break;
+			return ((uint32_t*)(mem))[memaddr];
 		default:
 			break;
 	}
@@ -991,7 +1031,9 @@ static void XGA_DrawWaitLine(const Bitu val, const Bitu len) {
             const bool foreground = !!((val >> (bits - n - 1u)) & 1u);
             XGA_DrawWaitLinePixel(foreground, 0u);
         }
-    } else if (mixselect == 0u) { /* foreground mix; CPU may supply pixel color */
+    } else if (mixselect == 0u || (mixselect == 2u && xga_mem_base != NULL)) {
+        /* foreground mix; CPU may supply pixel color. ATI Mach8 (8514/A): with PIX_CNTL mix select 2 and a CPU data
+         * mix source the data are pixels as well (Windows 3.1's 8514.DRV draws icons this way). */
         for (unsigned int n = 0; n < bits / 8u && xga.waitcmd.wait; ++n) {
             const Bitu pixel = (val >> (8u * n)) & 0xffu;
             XGA_DrawWaitLinePixel(true, pixel);
@@ -999,7 +1041,7 @@ static void XGA_DrawWaitLine(const Bitu val, const Bitu len) {
     } else if (mixselect == 3u) { /* active VRAM planes choose mix */
         for (unsigned int n = 0; n < bits / 8u && xga.waitcmd.wait; ++n) {
             const Bitu old = XGA_GetPoint(xga.waitcmd.curx, xga.waitcmd.cury);
-            XGA_DrawWaitLinePixel((old & xga.readmask) == xga.readmask, 0u);
+            XGA_DrawWaitLinePixel((old & XGA_ReadMask()) == XGA_ReadMask(), 0u);
         }
     } else { /* mask source 01 is reserved on these S3 chips */
         static bool warned = false;
@@ -1100,6 +1142,44 @@ void XGA_DrawWait(Bitu val, Bitu len) {
 					break;
 			
 				case 0x02: // Data from PIX_TRANS selects the mix
+					/* ATI Mach8 (8514/A): with a CPU data mix source the data are 8-bit pixels, not a mask */
+					if (xga_mem_base != NULL && (((xga.foremix >> 5) & 3) == 2 || ((xga.backmix >> 5) & 3) == 2)) {
+						const unsigned int n = (len >= 2 && (xga.waitcmd.buswidth & 0x60u)) ? 2u : 1u;
+						for (unsigned int b=0;b < n && xga.waitcmd.wait;b++) {
+							xga.waitcmd.newline = false;
+							XGA_DrawWaitSub(xga.foremix, (val >> (8u * b)) & 0xFFu);
+							if((xga.waitcmd.cury<2048) && (xga.waitcmd.cury >= xga.waitcmd.y2))
+								xga.waitcmd.wait = false;
+						}
+						break;
+					}
+					/* ATI Mach8 (Graphics Ultra), across plane mode on a 16-bit bus: each byte holds one group of
+					 * 4 pixels aligned to X mod 4, in bits 4, 3, 2, 1 for X mod 4 = 0, 1, 2, 3. A row ending inside
+					 * a group drops the rest of that byte. (The same as 86Box's 8514/A emulation.) Windows 3.1's
+					 * 8514.DRV uploads its font cache this way. The word is already in byte order here. */
+					if (xga_mem_base != NULL && (xga.curcommand & 0x0202u) == 0x0202u && !(xga.curcommand & 0x8u) && len >= 2) {
+						for (unsigned int b=0;b < 2 && xga.waitcmd.wait;b++) {
+							const unsigned int bytev = (unsigned int)((val >> (8u * b)) & 0xFFu);
+							xga.waitcmd.newline = false;
+							for (;;) {
+								const unsigned int ph = xga.waitcmd.curx & 3u;
+								mixmode = ((bytev >> (4u - ph)) & 1u) ? xga.foremix : xga.backmix;
+								switch((mixmode >> 5) & 0x03) {
+									case 0x00: srcval = xga.backcolor; break;
+									case 0x01: srcval = xga.forecolor; break;
+									default: srcval = 0; break;
+								}
+								XGA_DrawWaitSub(mixmode, srcval);
+								if((xga.waitcmd.cury<2048) && (xga.waitcmd.cury >= xga.waitcmd.y2)) {
+									xga.waitcmd.wait = false;
+									break;
+								}
+								if (xga.waitcmd.newline || ph == 3u) break;
+							}
+						}
+						break;
+					}
+
 					Bitu chunksize;
 					Bitu chunks;
 					switch(xga.waitcmd.buswidth&0x60) {
@@ -1225,7 +1305,7 @@ void XGA_BlitRect(Bitu val) {
 
 			if(mixselect == 0x3) {
 				/* Explanation in XGA_DrawPattern */
-				if ((srcdata&xga.readmask) == xga.readmask)
+				if ((srcdata&XGA_ReadMask()) == XGA_ReadMask())
 					mixmode = xga.foremix;
 				else
 					mixmode = xga.backmix;
@@ -1346,7 +1426,7 @@ void XGA_DrawPattern(Bitu val) {
 				 * screen where the image was when you released the mouse. Creative Writer clears the image by drawing a
 				 * BLACK rectangle, while the DOSBox SVN "guess" mistakenly chose the background color and therefore a
 				 * WHITE rectangle. */
-				if ((srcdata&xga.readmask) == xga.readmask)
+				if ((srcdata&XGA_ReadMask()) == XGA_ReadMask())
 					mixmode = xga.foremix;
 				else
 					mixmode = xga.backmix;
@@ -1382,9 +1462,81 @@ void XGA_DrawPattern(Bitu val) {
 	}
 }
 
+/* 8514/A "read" commands (PCDATA set, WRITE clear): the pixels go to the CPU through PIX_TRANS (E2E8h).
+ * Windows 3.1's 8514.DRV reads back off-screen memory this way and waits for DATA READY (GP_STAT bit 8).
+ * Not in XGAStatus so the save state layout stays the same. */
+static std::vector<uint8_t> xga_readback;
+static size_t xga_readback_pos = 0;
+static bool xga_readback_16 = false;      /* 16-bit bus: two pixels per read */
+static bool xga_readback_hifirst = false; /* 16-bit bus without BYTE SWAP: first pixel in the high byte */
+
+static bool XGA_ReadbackPending(void) {
+	return xga_readback_pos < xga_readback.size();
+}
+
+static uint8_t XGA_ReadbackPixel(void) {
+	return XGA_ReadbackPending() ? xga_readback[xga_readback_pos++] : 0;
+}
+
+static void XGA_StartReadback(Bitu val) {
+	const unsigned int type = (unsigned int)(val >> 13u) & 7u;
+
+	xga_readback.clear();
+	xga_readback_pos = 0;
+	xga_readback_16 = (val & 0x200u) != 0;
+	xga_readback_hifirst = xga_readback_16 && !(val & 0x1000u);
+
+	if (type == 1) {
+		/* line: vector direction in bits 5-7 (0 = 0 degrees, counterclockwise in 45 degree steps) */
+		static const int dx[8] = { 1, 1, 0,-1,-1,-1, 0, 1 };
+		static const int dy[8] = { 0,-1,-1,-1, 0, 1, 1, 1 };
+		const unsigned int dir = (unsigned int)(val >> 5u) & 7u;
+		unsigned int count = xga.MAPcount + 1u;
+		if (val & 4u) count--; /* last pixel off */
+		int x = xga.curx, y = xga.cury;
+		for (unsigned int i=0;i < count;i++) {
+			xga_readback.push_back((uint8_t)XGA_GetPoint((Bitu)(x & 0xFFF),(Bitu)(y & 0xFFF)));
+			x += dx[dir]; y += dy[dir];
+		}
+	}
+	else if (type == 2) {
+		/* rectangle: rows, x and y direction in bits 5 and 7 */
+		const int stepx = (val & 0x20u) ? 1 : -1;
+		const int stepy = (val & 0x80u) ? 1 : -1;
+		int y = xga.cury;
+		for (unsigned int r=0;r <= xga.MIPcount;r++,y += stepy) {
+			int x = xga.curx;
+			for (unsigned int c=0;c <= xga.MAPcount;c++,x += stepx)
+				xga_readback.push_back((uint8_t)XGA_GetPoint((Bitu)(x & 0xFFF),(Bitu)(y & 0xFFF)));
+		}
+	}
+}
+
+static Bitu XGA_ReadPixTrans(Bitu len) {
+	if (xga_readback_16 && len >= 2) {
+		const unsigned int a = XGA_ReadbackPixel(), b = XGA_ReadbackPixel();
+		return xga_readback_hifirst ? ((a << 8u) | b) : (a | (b << 8u));
+	}
+	return XGA_ReadbackPixel();
+}
+
 void XGA_DrawCmd(Bitu val, Bitu len) {
     (void)len;//UNUSED
 	uint16_t cmd;
+
+	/* any new command ends a read that was not finished */
+	xga_readback.clear();
+	xga_readback_pos = 0;
+
+	/* 8514/A read commands (8bpp only): pixels to the CPU. The S3 has them as well. */
+	if ((val & 0x100u) && !(val & 1u) && (((val >> 13u) & 7u) == 1u || ((val >> 13u) & 7u) == 2u) &&
+		XGA_COLOR_MODE == M_LIN8 && svgaCard == SVGA_ATI/*only tested with the Mach8 so far*/) {
+		xga.curcommand = val;
+		xga.waitcmd.wait = false;
+		XGA_StartReadback(val);
+		return;
+	}
+
 	cmd = (uint16_t)(val >> 13ul);
 	if (val & 0x800) cmd |= 0x8u; // S3 CMD bit 3
 #if XGA_SHOW_COMMAND_TRACE == 1
@@ -3014,6 +3166,7 @@ void XGA_Write(Bitu port, Bitu val, Bitu len) {
 
 		case 0x92e8:
 			xga.ErrTerm = val&0x3FFF;
+			xga_errterm_raw = (uint16_t)val;
 			break;
 		case 0x96e8:
 			xga.MAPcount = val&0x0fff;
@@ -3375,7 +3528,8 @@ Bitu XGA_Read(Bitu port, Bitu len) {
 	switch(port) {
 		case 0x8118:
 		case 0x9ae8:
-			return 0x400; // nothing busy
+			/* bit 8: DATA READY, pixels of a read command waiting in PIX_TRANS */
+			return 0x400 | (XGA_ReadbackPending() ? 0x100u : 0x000u); // nothing busy
 		case 0x81ec: // S3 video data processor
 			return 0x00007000;
 		case 0x8504: // S3 ViRGE Subsystem Status Register
@@ -3420,7 +3574,7 @@ Bitu XGA_Read(Bitu port, Bitu len) {
 			return vga_read_p3d5(0,0);
 		case 0x9ae9:
 			if(xga.waitcmd.wait) return 0x4;
-			else return 0x0;
+			else return 0x0 | (XGA_ReadbackPending() ? 0x1u : 0x0u);
 		case 0xbee8:
 			return XGA_Read_Multifunc();
 		case 0xb2e8:
@@ -3433,6 +3587,23 @@ Bitu XGA_Read(Bitu port, Bitu len) {
 			return XGA_GetDualReg(xga.writemask);
 		case 0xaee8:
 			return XGA_GetDualReg(xga.readmask);
+		/* 8514/A: the position, step, error term and pixel count registers read back. 8514/A detection
+		 * (IBM, Windows 8514 driver, ATI) writes ERR_TERM and checks the value read back. */
+		case 0xe2e8:
+			if (XGA_ReadbackPending()) return XGA_ReadPixTrans(len);
+			break;
+		case 0x82e8:
+			return xga.cury;
+		case 0x86e8:
+			return xga.curx;
+		case 0x8ae8:
+			return xga.desty;
+		case 0x8ee8:
+			return xga.destx;
+		case 0x92e8:
+			return xga_errterm_raw; /* 8514/A: bits 13-15 have no function but read back */
+		case 0x96e8:
+			return xga.MAPcount;
 		default:
 			if (s3Card >= S3_ViRGE) {
 				uint32_t r;
@@ -3448,6 +3619,8 @@ Bitu XGA_Read(Bitu port, Bitu len) {
 	}
 	return 0xffffffff;
 }
+
+void XGA_Register8514EnginePorts(void);
 
 void VGA_SetupXGA(void) {
 	if (!IS_VGA_ARCH) return;
@@ -3476,6 +3649,17 @@ void VGA_SetupXGA(void) {
 	xga.virge.mpc_raw[(0x8208u - 0x8200u) >> 2u] = 0x00000808;
 	xga.virge.mpc_raw[(0x820Cu - 0x8200u) >> 2u] = 0x08080810;
 
+	xga_mem_base = NULL;
+	xga_mem_size = 0;
+
+	/* ATI Mach8: 8514/A compatible, with its own memory */
+	if (svgaCard == SVGA_ATI) {
+		extern void Mach8_Setup(void);
+		xga.writemask = xga.readmask = 0xFF;
+		Mach8_Setup();
+		return;
+	}
+
 	if (svgaCard != SVGA_S3Trio) return;
 
 	IO_RegisterWriteHandler(0x42e8,&XGA_Write,IO_MB | IO_MW | IO_MD);
@@ -3483,7 +3667,15 @@ void VGA_SetupXGA(void) {
 
 	IO_RegisterWriteHandler(0x46e8,&XGA_Write,IO_MB | IO_MW | IO_MD);
 	IO_RegisterWriteHandler(0x4ae8,&XGA_Write,IO_MB | IO_MW | IO_MD);
-	
+
+	XGA_Register8514EnginePorts();
+
+	IO_RegisterWriteHandler(0xe2e0,&XGA_Write,IO_MB | IO_MW | IO_MD);
+	IO_RegisterReadHandler(0xe2e0,&XGA_Read,IO_MB | IO_MW | IO_MD);
+}
+
+/* The 8514/A drawing engine registers, shared by the S3 and the ATI Mach8 */
+void XGA_Register8514EnginePorts(void) {
 	IO_RegisterWriteHandler(0x82e8,&XGA_Write,IO_MB | IO_MW | IO_MD);
 	IO_RegisterReadHandler(0x82e8,&XGA_Read,IO_MB | IO_MW | IO_MD);
 	IO_RegisterWriteHandler(0x82e9,&XGA_Write,IO_MB | IO_MW | IO_MD);
@@ -3560,9 +3752,6 @@ void VGA_SetupXGA(void) {
 
 	IO_RegisterWriteHandler(0xe2e8,&XGA_Write,IO_MB | IO_MW | IO_MD);
 	IO_RegisterReadHandler(0xe2e8,&XGA_Read,IO_MB | IO_MW | IO_MD);
-
-	IO_RegisterWriteHandler(0xe2e0,&XGA_Write,IO_MB | IO_MW | IO_MD);
-	IO_RegisterReadHandler(0xe2e0,&XGA_Read,IO_MB | IO_MW | IO_MD);
 
 	IO_RegisterWriteHandler(0xe2ea,&XGA_Write,IO_MB | IO_MW | IO_MD);
 	IO_RegisterReadHandler(0xe2ea,&XGA_Read,IO_MB | IO_MW | IO_MD);

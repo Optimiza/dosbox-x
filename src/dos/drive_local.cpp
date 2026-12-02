@@ -1353,6 +1353,21 @@ void drivezRegister(std::string const& path, std::string const& target_dir, bool
     dos.loaded_codepage = cp;
 }
 
+#if defined(WIN32)
+/* With 8.3 names on, the file system gives a long name a short alias of its own. */
+static bool host_made_alias(const host_cnv_char_t *host_name) {
+	bool alias = true;
+	WIN32_FIND_DATAW data;
+	HANDLE find = FindFirstFileW(host_name, &data);
+	if (find != INVALID_HANDLE_VALUE) {
+		alias = data.cAlternateFileName[0] != 0;
+		FindClose(find);
+	}
+	return alias;
+}
+#else
+static bool host_made_alias(const host_cnv_char_t *) { return false; }
+#endif
 // The host path of a DOS name on this drive, each part expanded to its host name; false when it does
 // not fit in CROSS_LEN. Sets no DOS error: TestDir and the other queries leave the error alone.
 bool localDrive::HostPath(char* hostname, const char* name) {
@@ -1381,21 +1396,6 @@ bool localDrive::ExpandHostPath(char* hostname, const char* name) {
 	DOS_SetError(DOSERR_PATH_NOT_FOUND);
 	return false;
 }
-#if defined(WIN32)
-/* With 8.3 names on, the file system gives a long name a short alias of its own. */
-static bool host_made_alias(const host_cnv_char_t *host_name) {
-	bool alias = true;
-	WIN32_FIND_DATAW data;
-	HANDLE find = FindFirstFileW(host_name, &data);
-	if (find != INVALID_HANDLE_VALUE) {
-		alias = data.cAlternateFileName[0] != 0;
-		FindClose(find);
-	}
-	return alias;
-}
-#else
-static bool host_made_alias(const host_cnv_char_t *) { return false; }
-#endif
 
 bool localDrive::FileCreate(DOS_File * * file,const char * name,uint16_t attributes) {
     if (nocachedir) EmptyCache();
@@ -2461,7 +2461,8 @@ bool localDrive::TestDir(const char * dir) {
     }
 
 	std::string temp_line=std::string(newdir);
-	if(temp_line.size() > 4 && temp_line[0]=='\\' && temp_line[1]=='\\' && temp_line[2]!='\\' && std::count(temp_line.begin()+3, temp_line.end(), '\\')==1) strcat(newdir,"\\");
+	// The separator and its terminator need the two bytes the host path cannot fill.
+	if(temp_line.size() > 4 && temp_line.size() < CROSS_LEN-1 && temp_line[0]=='\\' && temp_line[1]=='\\' && temp_line[2]!='\\' && std::count(temp_line.begin()+3, temp_line.end(), '\\')==1) strcat(newdir,"\\");
 
 	// Skip directory test, if "\"
 	size_t len = strlen(newdir);
@@ -2649,7 +2650,7 @@ bool localDrive::AllocationInfo64(uint32_t* _bytes_sector, uint32_t* _sectors_cl
                     if(g1) *_total_clusters = allocation.total_clusters;
                     if(g2) *_free_clusters = allocation.free_clusters;
                     if(freesizecap == 2) {
-                        if(diff<0 && (-diff)>*_free_clusters)
+						if (diff < 0 && static_cast<uint64_t>(-diff) > *_free_clusters)
                             *_free_clusters = 0;
                         else
                             *_free_clusters += (uint16_t)diff;

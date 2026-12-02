@@ -388,6 +388,12 @@ const char* const mode_texts[M_MAX] = {
 //#define LOG(X,Y) LOG_MSG
 
 bool et4k_highcolor_half_pixel_rate();
+/* ATI Mach8 (vga_mach8.cpp): its own display while passthrough selects it */
+bool Mach8_DisplayActive(void);
+bool Mach8_GetTiming(Bitu &htotal,Bitu &hdend,Bitu &hbstart,Bitu &hbend,Bitu &hrstart,Bitu &hrend,
+	Bitu &vtotal,Bitu &vdend,Bitu &vbstart,Bitu &vbend,Bitu &vrstart,Bitu &vrend,Bitu &clock,Bitu &oscclock);
+bool Mach8_GetDisplayMemory(uint8_t* &base,Bitu &mask,Bitu &start,Bitu &pitch);
+
 
 double vga_fps = 70;
 double vga_mode_time_base = -1;
@@ -1166,7 +1172,7 @@ static uint8_t * VGA_Draw_Linear_Line(Bitu vidstart, Bitu /*line*/) {
 }
 
 static void VGA_RawDraw_Xlat32_VGA_CRTC_bmode_Line(uint8_t *dst,Bitu vidstart, Bitu line) {
-    if (vga.crtc.maximum_scan_line & 0x80) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. */
+    if ((vga.crtc.maximum_scan_line & 0x80) || ET4K_6845DoubleScan()) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. Tseng ET4000 6845 mode: the AT&T double scan. */
     const uint8_t *vram = vga.draw.linear_base + (((line & vga.tandy.line_mask) << (2+vga.tandy.line_shift)) & vga.draw.linear_mask);
     const Bitu vidmask = vga.tandy.line_mask ? ((vga.tandy.addr_mask << 2) | 3) : vga.draw.linear_mask;
     const Bitu count = (vga.draw.width>>(2/*4 pixels*/));
@@ -1190,7 +1196,7 @@ static void VGA_RawDraw_Xlat32_VGA_CRTC_bmode_Line(uint8_t *dst,Bitu vidstart, B
 
 /* WARNING: This routine assumes (vidstart&3) == 0 */
 static uint8_t * VGA_Draw_Xlat32_VGA_CRTC_bmode_Line(Bitu vidstart, Bitu line) {
-    if (vga.crtc.maximum_scan_line & 0x80) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. */
+    if ((vga.crtc.maximum_scan_line & 0x80) || ET4K_6845DoubleScan()) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. Tseng ET4000 6845 mode: the AT&T double scan. */
     const uint8_t *vram = vga.draw.linear_base + (((line & vga.tandy.line_mask) << (2+vga.tandy.line_shift)) & vga.draw.linear_mask);
     const Bitu vidmask = vga.tandy.line_mask ? ((vga.tandy.addr_mask << 2) | 3) : vga.draw.linear_mask;
     const Bitu skip = 4u << vga.config.addr_shift; /* how much to skip after drawing 4 pixels */
@@ -1349,7 +1355,7 @@ static uint8_t * VGA_Draw_DOSBOXIG_1bpp4plane(Bitu vidstart, Bitu line) { // ren
  *
  *      Don't believe me? Look at the VGA register dumps on Hackipedia.org and see for yourself. */
 template <const unsigned int card,typename templine_type_t> static uint8_t * EGA_Planar_Common_Line(uint8_t *dst,Bitu vidstart, Bitu line) {
-    if (vga.crtc.maximum_scan_line & 0x80) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. */
+    if ((vga.crtc.maximum_scan_line & 0x80) || ET4K_6845DoubleScan()) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. Tseng ET4000 6845 mode: the AT&T double scan. */
     const uint8_t *vram = vga.draw.linear_base + (((line & vga.tandy.line_mask) << (2+vga.tandy.line_shift)) & vga.draw.linear_mask);
     const Bitu vidmask = vga.tandy.line_mask ? ((vga.tandy.addr_mask << 2) | 3) : vga.draw.linear_mask;
     Bitu count = vga.draw.blocks + ((vga.draw.panning + 7u) >> 3u);
@@ -1386,7 +1392,7 @@ template <const unsigned int card,typename templine_type_t> static uint8_t * EGA
 }
 
 template <const unsigned int card,typename templine_type_t> static uint8_t * EGA_Planar_Common_LineOddEven(uint8_t *dst,Bitu vidstart, Bitu line) {
-    if (vga.crtc.maximum_scan_line & 0x80) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. */
+    if ((vga.crtc.maximum_scan_line & 0x80) || ET4K_6845DoubleScan()) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. Tseng ET4000 6845 mode: the AT&T double scan. */
     const uint8_t *vram = vga.draw.linear_base + (((line & vga.tandy.line_mask) << (2+vga.tandy.line_shift)) & vga.draw.linear_mask);
     const Bitu vidmask = vga.tandy.line_mask ? ((vga.tandy.addr_mask << 2) | 3) : vga.draw.linear_mask;
     Bitu count = vga.draw.blocks + ((vga.draw.panning + 7u) >> 3u);
@@ -1474,7 +1480,7 @@ template <const unsigned int card,typename templine_type_t> static inline void E
 }
 
 template <const unsigned int card,typename templine_type_t> static uint8_t * EGA_Planar2BPP_Common_Line(uint8_t *dst,Bitu vidstart, Bitu line) {
-    if (vga.crtc.maximum_scan_line & 0x80) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. */
+    if ((vga.crtc.maximum_scan_line & 0x80) || ET4K_6845DoubleScan()) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. Tseng ET4000 6845 mode: the AT&T double scan. */
     const uint8_t *vram = vga.draw.linear_base + (((line & vga.tandy.line_mask) << (2+vga.tandy.line_shift)) & vga.draw.linear_mask);
     const Bitu vidmask = vga.tandy.line_mask ? ((vga.tandy.addr_mask << 2) | 3) : vga.draw.linear_mask;
     Bitu count = vga.draw.blocks + ((vga.draw.panning + 7u) >> 3u);
@@ -1530,13 +1536,55 @@ static void VGA_RawDraw_2BPP_Line_as_VGA(uint8_t *dst,Bitu vidstart, Bitu line) 
 
 static uint8_t * VGA_Draw_VGA_Packed4_Xlat32_Line(Bitu vidstart, Bitu /*line*/) {
     uint32_t* temps = (uint32_t*) TempLine;
+    /* the left pixel is in bits 4-7, except in ATI VGA Wonder mode 65h where it is in bits 0-3 */
+    const unsigned int first = ATI_Packed4() ? 0u : 4u;
+    const unsigned int second = first ^ 4u;
 
     for (Bitu i = 0; i < ((vga.draw.line_length>>2)+vga.draw.panning); i += 2) {
         uint8_t t = vga.draw.linear_base[ vidstart & vga.draw.linear_mask ];
         vidstart++;
 
-        temps[i+0] = vga.dac.xlat32[(t>>4)&0xF];
-        temps[i+1] = vga.dac.xlat32[(t>>0)&0xF];
+        temps[i+0] = vga.dac.xlat32[(t>>first)&0xF];
+        temps[i+1] = vga.dac.xlat32[(t>>second)&0xF];
+    }
+
+    return TempLine + (vga.draw.panning*4);
+}
+
+/* ATI VGA Wonder mode 67h: 1024x768 4-color planar. Each address is read like a 16-color planar
+ * pixel group (8 pixels of 4 bits), but every 4-bit pixel is shown as two 2-bit pixels: planes 2-3
+ * first (even pixel), then planes 0-1 (odd pixel), so one address gives 16 pixels.
+ *
+ * Colors: bits 4-5 of the attribute palette registers pick one of four fixed palettes (WHATVGA ATI
+ * notes, "Mode 67h palette set"). The ATI BIOS sets this mode up with the identity attribute palette
+ * and the 64-color EGA palette in DAC entries 0-3Fh, so the palettes are taken as EGA rgbRGB color
+ * codes sent straight to the DAC (VGA_DAC_UpdateColor makes xlat32 a plain DAC lookup in this mode). */
+static inline uint32_t ATI_4Color_Xlat32(const unsigned int set,const unsigned int px) {
+    static const uint8_t sets[4][4] = {
+        { 0x00, 0x07, 0x38, 0x3F }, /* black, white, grey, bright white */
+        { 0x00, 0x02, 0x04, 0x3E }, /* black, green, red, yellow */
+        { 0x00, 0x03, 0x04, 0x07 }, /* black, cyan, red, white */
+        { 0x00, 0x03, 0x05, 0x07 }  /* black, cyan, magenta, white */
+    };
+    return vga.dac.xlat32[sets[set][px]];
+}
+
+static uint8_t * VGA_Draw_ATI_4Color_Xlat32_Line(Bitu vidstart, Bitu /*line*/) {
+    const unsigned int set = (vga.attr.palette[0] >> 4) & 3;
+    uint32_t* temps = (uint32_t*) TempLine;
+    Bitu count = vga.draw.blocks + ((vga.draw.panning + 15u) >> 4u);
+    Bitu i = 0;
+
+    while (count > 0u) {
+        const uint8_t *p = &vga.draw.linear_base[ vidstart & vga.draw.linear_mask & ~((Bitu)3u) ];
+        for (int b = 7; b >= 0; b--) {
+            const unsigned int v = /* the 4-bit planar pixel, plane N = bit N */
+                ((p[0] >> b) & 1u) | (((p[1] >> b) & 1u) << 1u) | (((p[2] >> b) & 1u) << 2u) | (((p[3] >> b) & 1u) << 3u);
+            temps[i++] = ATI_4Color_Xlat32(set,v >> 2u);
+            temps[i++] = ATI_4Color_Xlat32(set,v & 3u);
+        }
+        vidstart += (uintptr_t)4 << (uintptr_t)vga.config.addr_shift;
+        count--;
     }
 
     return TempLine + (vga.draw.panning*4);
@@ -2939,7 +2987,7 @@ struct first_equal {
 };
 
 template <const unsigned int card,typename templine_type_t> static inline uint8_t* EGAVGA_TEXT_Combined_Draw_Line(uint8_t *dst,Bitu vidstart,Bitu line) {
-    if (vga.crtc.maximum_scan_line & 0x80) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. */
+    if ((vga.crtc.maximum_scan_line & 0x80) || ET4K_6845DoubleScan()) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. Tseng ET4000 6845 mode: the AT&T double scan. */
     const uint8_t *vram = vga.draw.linear_base + (((line & vga.tandy.line_mask) << (2+vga.tandy.line_shift)) & vga.draw.linear_mask);
     const Bitu vidmask = vga.tandy.line_mask ? ((vga.tandy.addr_mask << 2) | 3) : vga.draw.linear_mask;
     const Bitu skip = 4u << vga.config.addr_shift; /* how much to skip after drawing 4 pixels */
@@ -3935,7 +3983,11 @@ static uint8_t VGA_GetBlankedIndex() {
 /* this is now called PER LINE because most VGA cards do not double-buffer the value.
  * a few demos rely on line compare schenanigans to play with the raster, as does my own VGA test program --J.C. */
 void VGA_Update_SplitLineCompare() {
-    vga.draw.split_line = (vga.config.line_compare + 1) / vga.draw.render_max;
+    /* CRTC mode control bit 2: the line compare counts in units of two scan lines like the other vertical registers */
+    if (IS_VGA_ARCH && (vga.crtc.mode_control & 0x04u))
+        vga.draw.split_line = ((vga.config.line_compare + 1) * 2) / vga.draw.render_max;
+    else
+        vga.draw.split_line = (vga.config.line_compare + 1) / vga.draw.render_max;
 
     if (svgaCard==SVGA_S3Trio) {
         /* FIXME: Is this really necessary? Is this what S3 chipsets do?
@@ -3963,7 +4015,7 @@ void VGA_Update_SplitLineCompare() {
          *
          * TODO: Pull out some S3 graphics cards and check split line behavior when line_compare == 0 */
         if (vga.config.line_compare==0) vga.draw.split_line=0;
-        if (vga.s3.reg_42 & 0x20) { // interlaced mode
+        if ((vga.s3.reg_42 & 0x20) || ET3K_Interlaced()) { // interlaced mode
             vga.draw.split_line *= 2;
         }
     }
@@ -3971,6 +4023,7 @@ void VGA_Update_SplitLineCompare() {
 }
 
 void VGA_DAC_DeferredUpdateColorPalette();
+void VGA_DAC_UpdateColorPalette();
 void VGA_DebugAddEvent(debugline_event &ev);
 void VGA_DrawDebugLine(uint8_t *line,unsigned int w);
 
@@ -4147,7 +4200,7 @@ again:
         }
 
         VGA_DAC_DeferredUpdateColorPalette();
-        if (GCC_UNLIKELY(vga.attr.disabled && !vga.dosboxig.svga)) {
+        if (GCC_UNLIKELY(vga.attr.disabled && !vga.dosboxig.svga && !Mach8_DisplayActive()/*the 8514/A picture does not go through the VGA*/)) {
             switch(machine) {
                 case MCH_PCJR:
                     // Displays the border color when screen is disabled
@@ -4343,7 +4396,7 @@ static void VGA_DrawEGASingleLine(Bitu /*blah*/) {
         vga.draw.render_step = 0;
 
     if (!skiprender) {
-        if (GCC_UNLIKELY(vga.attr.disabled && !vga.dosboxig.svga)) {
+        if (GCC_UNLIKELY(vga.attr.disabled && !vga.dosboxig.svga && !Mach8_DisplayActive()/*the 8514/A picture does not go through the VGA*/)) {
             memset(TempLine, 0, TempLineSize);
             RENDER_DrawLine(TempLine);
         } else {
@@ -6662,7 +6715,16 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 
 	float draw_skip = 0.0;
 
-	if (vga.dosboxig.svga) {
+	uint8_t *m8base; Bitu m8mask,m8start,m8pitch;
+	if (Mach8_GetDisplayMemory(m8base,m8mask,m8start,m8pitch)) {
+		/* ATI Mach8 display: its own memory, no VGA split screen or panning */
+		vga.draw.linear_base = m8base;
+		vga.draw.linear_mask = m8mask;
+		vga.draw.address = m8start;
+		vga.draw.address_line = 0;
+		vga.draw.split_line = 0x10000;
+	}
+	else if (vga.dosboxig.svga) {
 		vga.draw.address = vga.dosboxig.display_offset;
 		vga.draw.linear_mask = vga.mem.memmask;
 		vga.draw.address_line = 0;
@@ -6685,6 +6747,7 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 					vga.draw.linear_mask = vga.mem.memmask;
 
 				vga.draw.address *= (Bitu)1u << (Bitu)vga.config.addr_shift; /* NTS: Remember the bizarre 4 x 4 mode most SVGA chipsets do */
+				if (SVGA_WidePlanar()) vga.draw.address *= 2u; /* ATI 28800 mode 55h: two planar addresses per character */
 				break;
 			case M_VGA:
 				/* TODO: Various SVGA chipsets have a bit to enable/disable 256KB wrapping */
@@ -6725,6 +6788,7 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 				vga.draw.byte_panning_shift = 4;
 				vga.draw.address += vga.draw.bytes_skip;
 				vga.draw.address *= vga.draw.byte_panning_shift;
+				vga.draw.address <<= SVGA_PackedAddressShift(); /* ATI 18800 512KB modes: 8 bytes per address */
 				vga.draw.address += vga.draw.panning;
 
 				/* S3 Trio64V+/ViRGE: with the Streams Processor in full operation (CR67 bits 3-2 = 11b)
@@ -6742,6 +6806,7 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 				vga.draw.byte_panning_shift = 4u;
 				vga.draw.address += vga.draw.bytes_skip;
 				vga.draw.address *= vga.draw.byte_panning_shift;
+				vga.draw.address <<= SVGA_PackedAddressShift(); /* ATI 18800 512KB modes: 8 bytes per address */
 				break;
 			case M_PC98:
 				vga.draw.linear_mask = 0xfff; // 1 page
@@ -7251,7 +7316,71 @@ void VGA_ResetDebugOverrides(void) {
 	vga.overopts.enable = false;
 }
 
+/* Tseng ET4000 6845 compatibility mode graphics (vga_tseng.cpp): CGA 320x200 4-color, 640x200 2-color and
+ * Hercules 720x348. The CGA/Hercules byte at offset b of the B8000h (B0000h) window is in plane b&1 at plane
+ * address b&~1 (odd/even, as table 4.3-5 of the ET4000 data book sets up the VGA). The colors are attribute
+ * indexes (IRGB) through the attribute controller palette and the DAC. */
+static bool et4k6845_draw_2bpp = false;    /* the format at VGA_SetupDrawing (the scan line buffer is sized for it) */
+static bool et4k6845_draw_mono = false;
+
+static uint8_t * ET4K_6845_Draw_Line(Bitu vidstart, Bitu line) {
+	const uint8_t mode = ET4K_6845ModeReg();
+	const uint8_t csel = ET4K_6845ColorReg();
+	const bool mono = et4k6845_draw_mono;
+	if (ET4K_6845DoubleScan()) line >>= 1u;
+	Bitu base = (line & vga.tandy.line_mask) << 13u;
+	if (mono && (mode & 0x80u)) base += 0x8000u; /* Hercules page select */
+	const uint8_t *vram = vga.mem.linear;
+	const Bitu vmask = vga.mem.memmask;
+	const Bitu bytes = vga.draw.blocks * 2u;
+	uint32_t *draw = (uint32_t*)TempLine;
+#define ET4K6845_BYTE(b) vram[((((b) & ~((Bitu)1u)) << 2u) | ((b) & 1u)) & vmask]
+	if (et4k6845_draw_2bpp) {
+		const unsigned int hi = (csel & 0x10u) ? 8u : 0u;
+		unsigned int c1,c2,c3;
+		if (mode & 0x04u) { c1 = 3; c2 = 4; c3 = 7; }          /* B&W mode: cyan, red, white */
+		else if (csel & 0x20u) { c1 = 3; c2 = 5; c3 = 7; }     /* cyan, magenta, white */
+		else { c1 = 2; c2 = 4; c3 = 6; }                       /* green, red, brown */
+		const uint32_t pal[4] = { vga.dac.xlat32[csel & 0x0fu], vga.dac.xlat32[c1 + hi],
+			vga.dac.xlat32[c2 + hi], vga.dac.xlat32[c3 + hi] };
+		for (Bitu x=0;x < bytes;x++) {
+			const Bitu b = base + ((vidstart + x) & 0x1fffu);
+			const uint8_t v = ET4K6845_BYTE(b);
+			draw[0] = pal[(v >> 6u) & 3u];
+			draw[1] = pal[(v >> 4u) & 3u];
+			draw[2] = pal[(v >> 2u) & 3u];
+			draw[3] = pal[v & 3u];
+			draw += 4;
+		}
+	}
+	else {
+		const uint32_t bg = vga.dac.xlat32[0];
+		const uint32_t fg = vga.dac.xlat32[mono ? 0x07u : (csel & 0x0fu)];
+		for (Bitu x=0;x < bytes;x++) {
+			const Bitu b = base + ((vidstart + x) & 0x1fffu);
+			const uint8_t v = ET4K6845_BYTE(b);
+			for (unsigned int i=0;i < 8u;i++) draw[i] = (v & (0x80u >> i)) ? fg : bg;
+			draw += 8;
+		}
+	}
+#undef ET4K6845_BYTE
+	return TempLine;
+}
+
 void VGA_CheckScanLength(void) {
+	if (ET4K_6845Active()) {
+		vga.draw.address_add = ET4K_6845RowAdd();
+		return;
+	}
+
+	{
+		uint8_t *m8base; Bitu m8mask,m8start,m8pitch;
+		if (Mach8_GetDisplayMemory(m8base,m8mask,m8start,m8pitch)) {
+			vga.draw.address_add = m8pitch;
+			return;
+		}
+	}
+
 	if (vga.dosboxig.svga) {
 		vga.draw.address_add=vga.dosboxig.bytes_per_scanline;
 		return;
@@ -7261,9 +7390,10 @@ void VGA_CheckScanLength(void) {
 		case M_EGA:
 		case M_LIN4:
 			vga.draw.address_add=vga.config.scan_len*(8u<<(unsigned int)vga.config.addr_shift);
+			if (SVGA_WidePlanar()) vga.draw.address_add *= 2u; /* ATI 28800 mode 55h: offset counts 4 bytes */
 			break;
 		case M_PACKED4:
-			vga.draw.address_add=vga.config.scan_len*8;
+			vga.draw.address_add=vga.config.scan_len*(8u<<SVGA_PackedAddressShift());
 			break;
 		case M_VGA:
 		case M_LIN8:
@@ -7311,7 +7441,12 @@ void VGA_CheckScanLength(void) {
 					// S3 Trio: Testing on a real S3 Virge PCI card shows that the
 					//          byte/word/dword bits have no effect on SVGA modes other
 					//          than the 16-color 800x600 SVGA mode.
-					vga.draw.address_add=vga.config.scan_len*(2u<<2u);
+					vga.draw.address_add=vga.config.scan_len*((2u<<2u)<<SVGA_PackedAddressShift()); /* ET3000 high res 256-color: 16 bytes */
+				}
+				else if (svgaCard == SVGA_ATI) {
+					// ATI 18800: the offset register counts 8 bytes (16 in the 512KB modes),
+					// the BIOS leaves the CRTC in byte mode for the extended 256-color modes.
+					vga.draw.address_add=vga.config.scan_len*(8u<<SVGA_PackedAddressShift());
 				}
 				else {
 					// Other cards (?)
@@ -7647,6 +7782,15 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 		}
 		vbend++;
 
+		/* CRTC mode control bit 2: the vertical timing counter is clocked every other horizontal sync, so the
+		 * vertical registers count in units of two scan lines (the ATI VGA Wonder BIOS uses this for its
+		 * 800x600 modes). The memory address still advances every scan line. */
+		if (IS_VGA_ARCH && (vga.crtc.mode_control & 0x04u)) {
+			vtotal *= 2u;   vdend *= 2u;
+			vbstart *= 2u;  vbend *= 2u;
+			vrstart *= 2u;  vrend *= 2u;
+		}
+
 		// TODO: Found a monitor document that lists two different scan rates for PC-98:
 		//
 		//       640x400  25.175MHz dot clock  70.15Hz refresh  31.5KHz horizontal refresh (basically, VGA)
@@ -7678,7 +7822,10 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 
 		/* Check for 8 or 9 character clock mode */
 		if (vga.seq.clocking_mode & 1 ) clock = oscclock/8; else clock = oscclock/9;
-		if (vga.mode==M_LIN15 || vga.mode==M_LIN16) clock *= 2;
+		if (vga.mode==M_LIN15 || vga.mode==M_LIN16) {
+			/* ET4000: one byte per dot clock, the Tseng BIOS doubles the clock instead (GetClock_ET4K) */
+			if (svgaCard != SVGA_TsengET4K) clock *= 2;
+		}
 		/* Check for pixel doubling, master clock/2 */
 		/* NTS: VGA 256-color mode has a dot clock NOT divided by two, because real hardware reveals
 		 *      that internally the card processes pixels 4 bits per cycle through a 8-bit shift
@@ -7687,6 +7834,9 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 			clock /=2;
 			oscclock /= 2;
 		}
+
+		/* ATI 18800 modes 65h and 67h: 16 pixels per character clock */
+		if (ATI_WideCharClock()) clock /= 2;
 
 		if (svgaCard==SVGA_S3Trio) {
 			// support for interlacing used by the S3 BIOS and possibly other drivers
@@ -7698,10 +7848,25 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 			}
 		}
 
+		if (ET3K_Interlaced()) {
+			vtotal *= 2;    vdend *= 2;
+			vbstart *= 2;   vbend *= 2;
+			vrstart *= 2;   vrend *= 2;
+		}
+
 		/* FIXME: This is based on correcting the hicolor mode for MFX/Transgression 2.
 		 *        I am not able to test against the Windows drivers at this time. */
 		if ((svgaCard == SVGA_TsengET3K || svgaCard == SVGA_TsengET4K) && et4k_highcolor_half_pixel_rate())
 			clock /= 2;
+		/* ATI VGA Wonder XL with the Sierra HiColor DAC: two DAC clocks per pixel */
+		if (ATI_HiColorHalfPixelRate())
+			clock /= 2;
+
+		/* ATI Mach8 display: the 8514/A CRT controller and clock instead of the VGA's */
+		Mach8_GetTiming(htotal,hdend,hbstart,hbend,hrstart,hrend,vtotal,vdend,vbstart,vbend,vrstart,vrend,clock,oscclock);
+
+		/* Tseng ET4000 6845 compatibility mode: the 6845 registers instead */
+		ET4K_6845GetTiming(htotal,hdend,hbstart,hbend,hrstart,hrend,vtotal,vdend,vbstart,vbend,vrstart,vrend,clock,oscclock);
 
 		if (vga.dosboxig.svga && vga.dosboxig.width != 0 && vga.dosboxig.height != 0) {
 			htotal = hdend = hbend = hbstart = hrstart = hrend = vga.dosboxig.width;
@@ -7885,6 +8050,9 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 
 	// Horizontal total (that's how long a line takes with whistles and bells)
 	vga.draw.delay.htotal = htotal*1000.0/clock; //in milliseconds
+	// End of the active display in the line (display enable goes inactive, see port 3DAh bit 0).
+	// The other machines set it above with their own clock.
+	if (IS_EGAVGA_ARCH) vga.draw.delay.hdend = hdend*1000.0/clock;
 	// Start and End of horizontal blanking
 	vga.draw.delay.hblkstart = hbstart*1000.0/clock; //in milliseconds
 	vga.draw.delay.hblkend = hbend*1000.0/clock; 
@@ -7942,6 +8110,15 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 		// 64 color EGA mode
 		VGA_ATTR_SetEGAMonitorPalette(EGA);
 	}
+	// ATI EGA/VGA Wonder: the TTL monitor colors depend on the sync polarity (see VGA_DAC_SendColor)
+	else if (IS_VGA_ARCH && svgaCard == SVGA_ATI && atiCard == ATI_EGAVGAWonder) {
+		static uint8_t last_sync = 0xFF;
+		const uint8_t sync = vga.misc_output & 0x81u;
+		if (sync != last_sync) {
+			last_sync = sync;
+			VGA_DAC_UpdateColorPalette();
+		}
+	}
 	// EGA frequency dependent monitor palette
 	else if (machine == MCH_EGA) {
 		if (vga.misc_output & 1) {
@@ -7992,7 +8169,14 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 	Bitu width=hdend;
 	Bitu height=vdend;
 
-	if (vga.dosboxig.svga) {
+	if (Mach8_DisplayActive()) {
+		/* ATI Mach8 display: one line of memory per scan line */
+		VGA_CheckScanLength();
+		vga.draw.address_line_total = 1;
+		vga.draw.render_max = 1;
+		vga.draw.doublescan_effect = vga.draw.doublescan_set;
+	}
+	else if (vga.dosboxig.svga) {
 		vga.draw.address_add = vga.dosboxig.bytes_per_scanline;
 		vga.draw.address_line_total = 1 + vga.dosboxig.vscale;
 		vga.draw.render_max = 1;
@@ -8033,6 +8217,13 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 				if (vga.crtc.maximum_scan_line & 0x80)
 					vga.draw.address_line_total *= 2;
 
+				/* Tseng ET4000 6845 compatibility mode: the AT&T double scan, and every scan line is drawn (the
+				 * lines of a character row are different lines of the CGA/Hercules interleave) */
+				if (ET4K_6845Active()) {
+					if (ET4K_6845DoubleScan()) vga.draw.address_line_total *= 2;
+					vga.draw.doublescan_effect = true;
+				}
+
 				/* if doublescan=false and line_total is even, then halve the height.
 				 * the VGA raster scan will skip every other line to accommodate that. */
 				/* 2023/04/26 bug fix: Do not divide by 2 unless VGA output! This broke EGA 200-line modes until this fix! */
@@ -8067,6 +8258,13 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 	}
 	vga.draw.linear_base = vga.mem.linear;
 	vga.draw.linear_mask = vga.mem.memmask;
+	{
+		uint8_t *m8base; Bitu m8mask,m8start,m8pitch;
+		if (Mach8_GetDisplayMemory(m8base,m8mask,m8start,m8pitch)) {
+			vga.draw.linear_base = m8base;
+			vga.draw.linear_mask = m8mask;
+		}
+	}
 
 	/* Some games and plenty of demoscene productions like to rely on
 	 * the fact that the standard VGA modes wrap around at 256KB even
@@ -8202,11 +8400,26 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 				bpp = 32;
 				vga.draw.blocks = width;
 				VGA_DrawLine = VGA_Draw_VGA_Packed4_Xlat32_Line;
+				if (ATI_Packed4()) pix_per_char = 16;
 				break;
 			case M_LIN4:
 			case M_EGA:
 				vga.draw.blocks = width;
-				if (IS_EGA_ARCH) {
+				if (ATI_4Color()) {
+					pix_per_char = 16;
+					VGA_DrawLine = VGA_Draw_ATI_4Color_Xlat32_Line;
+					VGA_DrawRawLine = NULL;
+					bpp = 32;
+				}
+				else if (SVGA_WidePlanar()) {
+					/* ATI 28800 mode 55h: 16 pixels, two planar addresses, per character clock */
+					pix_per_char = 16;
+					vga.draw.blocks = width * 2u;
+					VGA_DrawLine = VGA_Draw_VGA_Planar_Xlat32_Line;
+					VGA_DrawRawLine = VGA_RawDraw_VGA_Planar_Xlat32_Line;
+					bpp = 32;
+				}
+				else if (IS_EGA_ARCH) {
 					if (vga.gfx.mode & 0x20) {
 						VGA_DrawLine = EGA_Draw_2BPP_Line_as_EGA;
 						VGA_DrawRawLine = VGA_RawDraw_2BPP_Line_as_VGA;
@@ -8494,6 +8707,22 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 			default:
 				LOG(LOG_VGA,LOG_ERROR)("Unhandled VGA mode %d while checking for resolution",vga.mode);
 				break;
+		}
+		/* Tseng ET4000 6845 compatibility mode: CGA/Hercules graphics from the VGA planes, CGA text 8 dots wide */
+		if (ET4K_6845Active()) {
+			if (vga.mode == M_CGA2 || vga.mode == M_CGA4 || vga.mode == M_HERC_GFX) {
+				vga.draw.blocks = width;
+				pix_per_char = (vga.mode == M_CGA4) ? 8 : 16;
+				et4k6845_draw_2bpp = (vga.mode == M_CGA4);
+				et4k6845_draw_mono = (vga.mode == M_HERC_GFX);
+				VGA_DrawLine = ET4K_6845_Draw_Line;
+				VGA_DrawRawLine = NULL;
+				bpp = 32;
+			}
+			else if (vga.mode == M_TEXT && (vga.misc_output & 1u)) {
+				pix_per_char = 8;
+				vga.draw.char9dot = false;
+			}
 		}
 		width *= pix_per_char;
 	}

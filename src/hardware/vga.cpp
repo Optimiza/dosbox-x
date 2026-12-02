@@ -219,6 +219,8 @@ bool vga_enable_hpel_effects = false;
 bool vga_enable_3C6_ramdac = false;
 bool egavga_per_scanline_hpel = true;
 bool vga_sierra_lock_565 = false;
+bool tseng_extension_key = true;
+std::string tseng_et4000_clocks = "auto";
 bool vga_fill_inactive_ram = false;
 bool enable_vga_resize_delay = false;
 bool vga_ignore_hdispend_change_if_smaller = false;
@@ -815,6 +817,8 @@ void VGA_Reset(Section*) {
 	vga_enable_3C6_ramdac = section->Get_bool("sierra ramdac");
 	vga_enable_hpel_effects = section->Get_bool("allow hpel effects");
 	vga_sierra_lock_565 = section->Get_bool("sierra ramdac lock 565");
+	tseng_extension_key = section->Get_bool("tseng extension key");
+	tseng_et4000_clocks = section->Get_string("tseng et4000 clocks");
 	vga_fill_inactive_ram = section->Get_bool("vga fill active memory");
 	hretrace_fx_avg_weight = section->Get_double("hretrace effect weight");
 	egavga_per_scanline_hpel = section->Get_bool("ega per scanline hpel");
@@ -1171,6 +1175,10 @@ void VGA_Reset(Section*) {
 		VGA_SetupXGA();
 		VGA_SetClock(0,CLK_25);
 		VGA_SetClock(1,CLK_28);
+		if (svgaCard == SVGA_TsengET4K) { /* the board's clock oscillators */
+			extern void ET4K_SetBoardClocks(void);
+			ET4K_SetBoardClocks();
+		}
 
 		/* Generate tables */
 		if (machine == MCH_HERC && hercCard < HERC_InColor)
@@ -2017,6 +2025,7 @@ void SVGA_Setup_Driver(void) {
 			break;
 		default:
 			if (IS_JEGA_ARCH) SVGA_Setup_JEGA();
+			else if (machine == MCH_EGA && atiCard == ATI_EGAVGAWonder) SVGA_Setup_ATI_EGA();
 			break;
 	}
 }
@@ -2033,6 +2042,8 @@ extern void POD_Save_VGA_Memory( std::ostream & );
 extern void POD_Save_VGA_Paradise( std::ostream & );
 extern void POD_Save_VGA_Tseng( std::ostream & );
 extern void POD_Save_VGA_XGA( std::ostream & );
+extern void POD_Save_VGA_ATI( std::ostream & );
+extern void POD_Save_VGA_Mach8( std::ostream & );
 extern void POD_Load_VGA_Draw( std::istream & );
 extern void POD_Load_VGA_Seq( std::istream & );
 extern void POD_Load_VGA_Attr( std::istream & );
@@ -2045,6 +2056,8 @@ extern void POD_Load_VGA_Memory( std::istream & );
 extern void POD_Load_VGA_Paradise( std::istream & );
 extern void POD_Load_VGA_Tseng( std::istream & );
 extern void POD_Load_VGA_XGA( std::istream & );
+extern void POD_Load_VGA_ATI( std::istream & );
+extern void POD_Load_VGA_Mach8( std::istream & );
 
 //save state support
 void *VGA_SetupDrawing_PIC_Event = (void*)((uintptr_t)VGA_SetupDrawing);
@@ -2173,6 +2186,8 @@ private:
 		POD_Save_VGA_Paradise(stream);
 		POD_Save_VGA_Tseng(stream);
 		POD_Save_VGA_XGA(stream);
+		POD_Save_VGA_ATI(stream); /* ATI save states only */
+		POD_Save_VGA_Mach8(stream); /* Mach8 save states only */
 	}
 
 	void setBytes(std::istream& stream) override
@@ -2284,6 +2299,8 @@ private:
 		POD_Load_VGA_Paradise(stream);
 		POD_Load_VGA_Tseng(stream);
 		POD_Load_VGA_XGA(stream);
+		POD_Load_VGA_ATI(stream); /* ATI save states only */
+		POD_Load_VGA_Mach8(stream); /* Mach8 save states only */
 
 		//********************************
 		//********************************

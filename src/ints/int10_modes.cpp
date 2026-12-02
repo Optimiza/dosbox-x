@@ -464,11 +464,15 @@ VideoModeBlock ModeList_VGA_Tseng[]={
 { 0x018  ,M_TEXT   ,1056 ,352, 132,44, 8, 8, 1 ,0xB0000 ,0x4000, 166, 428, 132, 352, 0, 0},
 { 0x019  ,M_TEXT   ,1056 ,350, 132,25, 8, 14,1 ,0xB0000 ,0x2000, 166, 428, 132, 350, 0, 0},
 { 0x01A  ,M_TEXT   ,1056 ,364, 132,28, 8, 13,1 ,0xB0000 ,0x2000, 192, 429, 132, 364, 0, 0},
+/* 21h-24h, 26h, 2Ah: values for the ET3000, Tseng_SetupModeList changes them for the ET4000 BIOS */
+{ 0x021  ,M_TEXT   ,1056 ,480, 132,60, 8, 8, 1 ,0xB8000 ,0x4000, 164, 508, 132, 480, 0, 0},/* ET4000 only */
 { 0x022  ,M_TEXT   ,1056 ,352, 132,44, 8, 8, 1 ,0xB8000 ,0x4000, 166, 428, 132, 352, 0, 0},
 { 0x023  ,M_TEXT   ,1056 ,350, 132,25, 8, 14,1 ,0xB8000 ,0x2000, 166, 428, 132, 350, 0, 0},
 { 0x024  ,M_TEXT   ,1056 ,364, 132,28, 8, 13,1 ,0xB8000 ,0x2000, 192, 429, 132, 364, 0, 0},
 { 0x025  ,M_LIN4   ,640 ,480 ,80 ,60 ,8 ,8  ,1 ,0xA0000 ,0xA000 ,100 ,525 ,80 ,480 , 0, 0},
+{ 0x026  ,M_TEXT   ,640 ,480 ,80 ,60 ,8 ,8  ,1 ,0xB8000 ,0x4000 ,100 ,525 ,80 ,480 , 0, 0},
 { 0x029  ,M_LIN4   ,800 ,600 ,100,37 ,8 ,16 ,1 ,0xA0000 ,0xA000, 128 ,663 ,100,600 , 0, 0},
+{ 0x02A  ,M_TEXT   ,800 ,600 ,100,40 ,8 ,15 ,1 ,0xB8000 ,0x2000 ,127 ,634 ,100,600 , 0, 0},/* ET4000 only */
 { 0x02D  ,M_LIN8   ,640 ,350 ,80 ,25 ,8 ,14 ,1 ,0xA0000 ,0x10000,100 ,449 ,80 ,350 , 0, 0},
 { 0x02E  ,M_LIN8   ,640 ,480 ,80 ,30 ,8 ,16 ,1 ,0xA0000 ,0x10000,100 ,525 ,80 ,480 , 0, 0},
 { 0x02F  ,M_LIN8   ,640 ,400 ,80 ,25 ,8 ,16 ,1 ,0xA0000 ,0x10000,100 ,449 ,80 ,400 , 0, 0},/* ET4000 only */
@@ -495,6 +499,25 @@ VideoModeBlock ModeList_VGA_Tseng[]={
 
 {0xFFFF  ,M_ERROR  ,0   ,0   ,0  ,0  ,0 ,0  ,0 ,0x00000 ,0x0000 ,0   ,0   ,0  ,0   ,0 , 0},
 };
+
+/* The ET4000 BIOS text modes 22h-24h use other font heights than the ET3000 BIOS, and 26h is 720 dots wide */
+static VideoModeBlock *Tseng_ModeList(void) {
+	static int setup_for = -1;
+	if (setup_for != (int)svgaCard) {
+		const bool et4k = (svgaCard == SVGA_TsengET4K);
+		setup_for = (int)svgaCard;
+		for (VideoModeBlock *b = ModeList_VGA_Tseng;b->mode != 0xffff;b++) {
+			switch (b->mode) {
+				case 0x22: b->sheight = et4k ? 396 : 352; b->cheight = et4k ? 9 : 8; b->vtotal = et4k ? 436 : 428; b->vdispend = b->sheight; break;
+				case 0x23: b->sheight = et4k ? 400 : 350; b->cheight = et4k ? 16 : 14; b->vtotal = et4k ? 436 : 428; b->vdispend = b->sheight; break;
+				case 0x24: b->sheight = et4k ? 392 : 364; b->cheight = et4k ? 14 : 13; b->vtotal = et4k ? 436 : 429; b->vdispend = b->sheight; break;
+				case 0x26: b->swidth = et4k ? 720 : 640; b->cwidth = et4k ? 9 : 8; break;
+				default: break;
+			}
+		}
+	}
+	return ModeList_VGA_Tseng;
+}
 
 VideoModeBlock ModeList_VGA_Paradise[]={
 /* mode  ,type     ,sw  ,sh  ,tw ,th ,cw,ch ,pt,pstart  ,plength,htot,vtot,hde,vde special flags */
@@ -533,6 +556,59 @@ VideoModeBlock ModeList_VGA_Paradise[]={
 
 {0xFFFF  ,M_ERROR  ,0   ,0   ,0  ,0  ,0 ,0  ,0 ,0x00000 ,0x0000 ,0   ,0   ,0  ,0   ,0 , 0},
 };
+
+/* ATI VGA Wonder (18800). The extended modes are programmed with the ATI BIOS register values, see
+ * FinishSetMode_ATI(); the timings here only feed the generic part of the mode set. */
+VideoModeBlock ModeList_VGA_ATI[]={
+/* mode  ,type     ,sw  ,sh  ,tw ,th ,cw,ch ,pt,pstart  ,plength,htot,vtot,hde,vde special flags */
+{ 0x000  ,M_TEXT   ,360 ,400 ,40 ,25 ,9 ,16 ,8 ,0xB8000 ,0x0800 ,50  ,449 ,40 ,400 ,_EGA_HALF_CLOCK, 0},
+{ 0x001  ,M_TEXT   ,360 ,400 ,40 ,25 ,9 ,16 ,8 ,0xB8000 ,0x0800 ,50  ,449 ,40 ,400 ,_EGA_HALF_CLOCK, 0},
+{ 0x002  ,M_TEXT   ,720 ,400 ,80 ,25 ,9 ,16 ,8 ,0xB8000 ,0x1000 ,100 ,449 ,80 ,400 ,0, 0},
+{ 0x003  ,M_TEXT   ,720 ,400 ,80 ,25 ,9 ,16 ,8 ,0xB8000 ,0x1000 ,100 ,449 ,80 ,400 ,0, 0},
+{ 0x004  ,M_CGA4   ,320 ,200 ,40 ,25 ,8 ,8  ,1 ,0xB8000 ,0x4000 ,50  ,449 ,40 ,400 ,_EGA_HALF_CLOCK	| _DOUBLESCAN | _REPEAT1, 0},
+{ 0x005  ,M_CGA4   ,320 ,200 ,40 ,25 ,8 ,8  ,1 ,0xB8000 ,0x4000 ,50  ,449 ,40 ,400 ,_EGA_HALF_CLOCK	| _DOUBLESCAN | _REPEAT1, 0},
+{ 0x006  ,M_CGA2   ,640 ,200 ,80 ,25 ,8 ,8  ,1 ,0xB8000 ,0x4000 ,100 ,449 ,80 ,400 ,_DOUBLESCAN | _REPEAT1, 0},
+{ 0x007  ,M_TEXT   ,720 ,400 ,80 ,25 ,9 ,16 ,8 ,0xB0000 ,0x1000 ,100 ,449 ,80 ,400 ,0, 0},
+
+{ 0x00D  ,M_EGA    ,320 ,200 ,40 ,25 ,8 ,8  ,8 ,0xA0000 ,0x2000 ,50  ,449 ,40 ,400 ,_EGA_HALF_CLOCK	| _DOUBLESCAN, 0},
+{ 0x00E  ,M_EGA    ,640 ,200 ,80 ,25 ,8 ,8  ,4 ,0xA0000 ,0x4000 ,100 ,449 ,80 ,400 ,_DOUBLESCAN, 0},
+{ 0x00F  ,M_EGA    ,640 ,350 ,80 ,25 ,8 ,14 ,2 ,0xA0000 ,0x8000 ,100 ,449 ,80 ,350 ,0, 0},
+{ 0x010  ,M_EGA    ,640 ,350 ,80 ,25 ,8 ,14 ,2 ,0xA0000 ,0x8000 ,100 ,449 ,80 ,350 ,0, 0},
+{ 0x011  ,M_EGA    ,640 ,480 ,80 ,30 ,8 ,16 ,1 ,0xA0000 ,0xA000 ,100 ,525 ,80 ,480 ,0, 0},
+{ 0x012  ,M_EGA    ,640 ,480 ,80 ,30 ,8 ,16 ,1 ,0xA0000 ,0xA000 ,100 ,525 ,80 ,480 ,0, 0},
+{ 0x013  ,M_VGA    ,320 ,200 ,40 ,25 ,8 ,8  ,1 ,0xA0000 ,0x2000 ,100 ,449 ,80 ,400 ,_REPEAT1, 0},
+
+{ 0x023  ,M_TEXT   ,1056,350 ,132,25 ,8 ,14 ,1 ,0xB8000 ,0x2000 ,163 ,367 ,132,350 ,0, 0},
+{ 0x027  ,M_TEXT   ,1056,350 ,132,25 ,8 ,14 ,1 ,0xB0000 ,0x2000 ,163 ,367 ,132,350 ,0, 0},
+{ 0x033  ,M_TEXT   ,1056,352 ,132,44 ,8 ,8  ,1 ,0xB8000 ,0x4000 ,163 ,367 ,132,352 ,0, 0},
+{ 0x037  ,M_TEXT   ,1056,352 ,132,44 ,8 ,8  ,1 ,0xB0000 ,0x4000 ,163 ,367 ,132,352 ,0, 0},
+{ 0x054  ,M_LIN4   ,800 ,600 ,100,42 ,8 ,14 ,1 ,0xA0000 ,0x10000,127 ,628 ,100,600 ,0, 0},
+{ 0x055  ,M_LIN4   ,1024,768 ,128,48 ,8 ,16 ,1 ,0xA0000 ,0x10000,79  ,838 ,64 ,768 ,0, 0},/* 28800 only */
+{ 0x05B  ,M_TEXT   ,640 ,480 ,80 ,30 ,8 ,16 ,1 ,0xB8000 ,0x2000 ,100 ,525 ,80 ,480 ,0, 0},
+{ 0x061  ,M_LIN8   ,640 ,400 ,80 ,25 ,8 ,16 ,1 ,0xA0000 ,0x10000,100 ,449 ,80 ,400 ,0, 0},
+{ 0x062  ,M_LIN8   ,640 ,480 ,80 ,30 ,8 ,16 ,1 ,0xA0000 ,0x10000,100 ,525 ,80 ,480 ,0, 0},
+{ 0x063  ,M_LIN8   ,800 ,600 ,100,42 ,8 ,14 ,1 ,0xA0000 ,0x10000,127 ,628 ,100,600 ,0, 0},
+{ 0x064  ,M_LIN8   ,1024,768 ,128,48 ,8 ,16 ,1 ,0xA0000 ,0x10000,158 ,838 ,128,768 ,0, 0},/* 28800, 1MB */
+{ 0x065  ,M_PACKED4,1024,768 ,128,48 ,8 ,16 ,1 ,0xA0000 ,0x10000,79  ,838 ,64 ,768 ,0, 0},
+{ 0x067  ,M_LIN4   ,1024,768 ,128,48 ,8 ,16 ,1 ,0xA0000 ,0x10000,79  ,838 ,64 ,768 ,0, 0},
+{ 0x06A  ,M_LIN4   ,800 ,600 ,100,42 ,8 ,14 ,1 ,0xA0000 ,0x10000,132 ,628 ,100,600 ,0, 0},/* 28800 only */
+{ 0x072  ,M_LIN15  ,640 ,480 ,80 ,30 ,8 ,16 ,1 ,0xA0000 ,0x10000,200 ,525 ,160,480 ,0, 0},/* VGA Wonder XL, HiColor DAC */
+
+{0xFFFF  ,M_ERROR  ,0   ,0   ,0  ,0  ,0 ,0  ,0 ,0x00000 ,0x0000 ,0   ,0   ,0  ,0   ,0 , 0},
+};
+
+/* The ATI 28800 BIOS has the 132x25 text modes 23h/27h with an 8x16 font and 400 lines, the 18800 BIOS with
+ * an 8x14 font and 350 lines (vga_ati.cpp has the register values) */
+void INT10_ATI28800_ModeList(bool is28800) {
+	for (VideoModeBlock *m = ModeList_VGA_ATI; m->mode != 0xFFFF; m++) {
+		if (m->mode == 0x23 || m->mode == 0x27) {
+			m->sheight = m->vdispend = is28800 ? 400 : 350;
+			m->cheight = is28800 ? 16 : 14;
+			m->htotal = is28800 ? 159 : 163;
+			m->vtotal = is28800 ? 449 : 367;
+		}
+	}
+}
 
 VideoModeBlock ModeList_EGA_200[]={
 /* mode  ,type     ,sw  ,sh  ,tw ,th ,cw,ch ,pt,pstart  ,plength,htot,vtot,hde,vde special flags */
@@ -863,10 +939,13 @@ bool INT10_SetCurMode(void) {
 			switch (svgaCard) {
 			case SVGA_TsengET4K:
 			case SVGA_TsengET3K:
-				mode_changed=SetCurMode(ModeList_VGA_Tseng,bios_mode);
+				mode_changed=SetCurMode(Tseng_ModeList(),bios_mode);
 				break;
 			case SVGA_ParadisePVGA1A:
 				mode_changed=SetCurMode(ModeList_VGA_Paradise,bios_mode);
+				break;
+			case SVGA_ATI:
+				mode_changed=SetCurMode(ModeList_VGA_ATI,bios_mode);
 				break;
 			case SVGA_S3Trio:
 				if (bios_mode>=0x68 && CurMode->mode==(bios_mode+0x98)) break;
@@ -896,6 +975,13 @@ bool INT10_SetCurMode(void) {
 extern int switchoutput;
 extern bool firstset;
 #endif
+/* monochrome modes: CRTC at 3B4h, text at B000h */
+static bool INT10_IsMonoMode(Bitu mode) {
+	if (mode == 7 || mode == 0xf) return true;
+	if (svgaCard == SVGA_ATI && (mode == 0x27 || mode == 0x37)) return true; /* ATI 132-column monochrome text */
+	return false;
+}
+
 static void FinishSetMode(bool clearmem) {
 	/* Clear video memory if needs be */
 	if (clearmem) {
@@ -926,7 +1012,7 @@ static void FinishSetMode(bool clearmem) {
 			break;
 		case M_TEXT: {
 			uint16_t max = (uint16_t)(CurMode->ptotal*CurMode->plength)>>1;
-			if (CurMode->mode == 7) {
+			if (INT10_IsMonoMode(CurMode->mode)) {
 				for (uint16_t ct=0;ct<max;ct++) real_writew(0xB000,ct*2,0x0720);
 			}
 			else {
@@ -952,6 +1038,9 @@ static void FinishSetMode(bool clearmem) {
 	}
 	/* Setup the BIOS */
 	if (CurMode->mode<128) real_writeb(BIOSMEM_SEG,BIOSMEM_CURRENT_MODE,(uint8_t)CurMode->mode);
+	/* Tseng HiColor modes (INT 10h AX=10F0h): the Tseng BIOS keeps the 256-color mode number (2Eh for 22Eh) */
+	else if ((svgaCard == SVGA_TsengET4K || svgaCard == SVGA_TsengET3K) && (CurMode->mode & 0xff00) == 0x200)
+		real_writeb(BIOSMEM_SEG,BIOSMEM_CURRENT_MODE,(uint8_t)(CurMode->mode & 0xff));
 	else real_writeb(BIOSMEM_SEG,BIOSMEM_CURRENT_MODE,(uint8_t)(CurMode->mode-0x98));	//Looks like the s3 bios
 #if 0
 //#if defined(USE_TTF)
@@ -967,7 +1056,7 @@ static void FinishSetMode(bool clearmem) {
 #endif
 	real_writew(BIOSMEM_SEG,BIOSMEM_NB_COLS,(uint16_t)CurMode->twidth);
 	real_writew(BIOSMEM_SEG,BIOSMEM_PAGE_SIZE,(uint16_t)CurMode->plength);
-	real_writew(BIOSMEM_SEG,BIOSMEM_CRTC_ADDRESS,((CurMode->mode==7 )|| (CurMode->mode==0x0f)) ? 0x3b4 : 0x3d4);
+	real_writew(BIOSMEM_SEG,BIOSMEM_CRTC_ADDRESS,INT10_IsMonoMode(CurMode->mode) ? 0x3b4 : 0x3d4);
 
 	/* NTS: According to the IBM PS/2 BIOS interface Technical Reference (1987), BIOS DATA area fields
 	 *      for number of rows and so on DO exist even for MCGA. */
@@ -1471,9 +1560,11 @@ bool INT10_SetVideoMode(uint16_t mode) {
 		VideoModeBlock *modelist;
 
 		if (svgaCard == SVGA_TsengET4K || svgaCard == SVGA_TsengET3K)
-			modelist = ModeList_VGA_Tseng;
+			modelist = Tseng_ModeList();
 		else if (svgaCard == SVGA_ParadisePVGA1A)
 			modelist = ModeList_VGA_Paradise;
+		else if (svgaCard == SVGA_ATI)
+			modelist = ModeList_VGA_ATI;
 		else if (IS_VGA_ARCH)
 			modelist = ModeList_VGA;
 		else
@@ -1619,13 +1710,19 @@ bool INT10_SetVideoMode(uint16_t mode) {
 		switch(svgaCard) {
 			case SVGA_TsengET4K:
 			case SVGA_TsengET3K:
-				if (!SetCurMode(ModeList_VGA_Tseng,mode)){
+				if (!SetCurMode(Tseng_ModeList(),mode)){
 					LOG(LOG_INT10,LOG_ERROR)("VGA:Trying to set illegal mode %X",mode);
 					return false;
 				}
 				break;
 			case SVGA_ParadisePVGA1A:
 				if (!SetCurMode(ModeList_VGA_Paradise,mode)){
+					LOG(LOG_INT10,LOG_ERROR)("VGA:Trying to set illegal mode %X",mode);
+					return false;
+				}
+				break;
+			case SVGA_ATI:
+				if (!SetCurMode(ModeList_VGA_ATI,mode)){
 					LOG(LOG_INT10,LOG_ERROR)("VGA:Trying to set illegal mode %X",mode);
 					return false;
 				}
@@ -1660,7 +1757,7 @@ bool INT10_SetVideoMode(uint16_t mode) {
 	IO_Write(0x3c4,1); IO_Write(0x3c5,0x20); // screen off
 
 	uint16_t crtc_base;
-	bool mono_mode=(mode == 7) || (mode==0xf);  
+	bool mono_mode=INT10_IsMonoMode(mode);
 	if (mono_mode) crtc_base=0x3b4;
 	else crtc_base=0x3d4;
 
@@ -1694,7 +1791,7 @@ bool INT10_SetVideoMode(uint16_t mode) {
 		misc_output = phys_readb(vptp+0x09);
 
 	IO_Write(0x3c2,misc_output);		//Setup for 3b4 or 3d4
-	real_writew(BIOSMEM_SEG,BIOSMEM_CRTC_ADDRESS,((CurMode->mode==7 )|| (CurMode->mode==0x0f)) ? 0x3b4 : 0x3d4); // update immediately
+	real_writew(BIOSMEM_SEG,BIOSMEM_CRTC_ADDRESS,INT10_IsMonoMode(CurMode->mode) ? 0x3b4 : 0x3d4); // update immediately
 
 	if (IS_VGA_ARCH && (svgaCard == SVGA_S3Trio)) {
 		// unlock the S3 registers
@@ -2245,7 +2342,7 @@ bool INT10_SetVideoMode(uint16_t mode) {
 			}
 			real_writeb(BIOSMEM_SEG,BIOSMEM_CURRENT_PAL,0x30);
 att_text16:
-			if (CurMode->mode==7) {
+			if (INT10_IsMonoMode(CurMode->mode) && CurMode->type == M_TEXT) {
 				att_data[0]=0x00;
 				att_data[8]=0x10;
 				for (i=1; i<8; i++) {
@@ -2413,7 +2510,7 @@ att_text16:
 				}
 				break;
 			case M_TEXT:
-				if (CurMode->mode==7) {
+				if (INT10_IsMonoMode(CurMode->mode)) {
 					if ((IS_VGA_ARCH) && (svgaCard == SVGA_S3Trio)) {
 						for (i=0;i<64;i++) {
 							IO_Write(0x3c9,mtext_s3_palette[i][0]);
@@ -2705,6 +2802,35 @@ Bitu VideoModeMemSize(VideoModeBlock* vmodeBlock,Bitu mode) {
 	return 0;
 }
 
+/* true if INT 10h can set this mode on the emulated card (mode list and video memory) */
+bool INT10_ModeExists(Bitu mode) {
+	const Bitu sz = VideoModeMemSize(mode);
+	if (sz == ~((Bitu)0)) return false;
+	if (svga.accepts_mode && !svga.accepts_mode(mode)) return false;
+	return true;
+}
+
+/* Entry of the video parameter table (40:A8h save pointer table) for standard VGA modes 0-13h, or 0 */
+RealPt INT10_GetVideoParameterTableEntry(Bitu mode) {
+	if (!IS_VGA_ARCH || mode > 0x13) return 0;
+
+	RealPt r_vsopt = real_readd(BIOSMEM_SEG,0xA8);
+	if (r_vsopt == 0) return 0;
+	RealPt r_vpt = real_readd(RealSeg(r_vsopt),RealOff(r_vsopt));
+	if (r_vpt == 0) return 0;
+
+	Bitu entry;
+	switch (mode) {
+		case 0: case 1: case 2: case 3: entry = (mode & 2) ? 0x18 : 0x17; break; /* 400-line text */
+		case 7: entry = 0x19; break;
+		case 15: case 16: entry = mode + 2; break; /* >64KB configuration */
+		case 17: case 18: case 19: entry = (mode - 17) + 0x1A; break;
+		default: entry = mode; break;
+	}
+
+	return RealMake(RealSeg(r_vpt),(uint16_t)(RealOff(r_vpt) + entry * 0x40u));
+}
+
 Bitu VideoModeMemSize(Bitu mode) {
 	if (!IS_VGA_ARCH)
 		return 0;
@@ -2714,10 +2840,13 @@ Bitu VideoModeMemSize(Bitu mode) {
 	switch (svgaCard) {
 	case SVGA_TsengET4K:
 	case SVGA_TsengET3K:
-		modelist = ModeList_VGA_Tseng;
+		modelist = Tseng_ModeList();
 		break;
 	case SVGA_ParadisePVGA1A:
 		modelist = ModeList_VGA_Paradise;
+		break;
+	case SVGA_ATI:
+		modelist = ModeList_VGA_ATI;
 		break;
 	default:
 		modelist = ModeList_VGA;

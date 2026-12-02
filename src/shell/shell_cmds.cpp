@@ -140,7 +140,7 @@ SHELL_Cmd cmd_list[]={
 
 const char *GetCmdName(int i) {
     size_t n = sizeof(cmd_list)/sizeof(cmd_list[0])-1;
-    return i>n?NULL:cmd_list[i].name;
+    return i < 0 || static_cast<size_t>(i) >= n ? NULL : cmd_list[i].name;
 }
 
 extern int enablelfn, lfn_filefind_handle, file_access_tries, lastmsgcp;
@@ -1895,7 +1895,7 @@ static bool doDir(DOS_Shell * shell, char * args, DOS_DTA dta, char * numformat,
 					shell->WriteOut("\n");
 					if (optP) {
 						p_count+=m+1;
-						if (p_count%GetPauseCount()<m+1) {
+						if (p_count%GetPauseCount() < static_cast<Bitu>(m + 1)) {
 							shell->WriteOut(MSG_Get("SHELL_CMD_PAUSE"));
 							uint8_t c;uint16_t n=1;
 							DOS_ReadFile(STDIN,&c,&n);
@@ -3220,7 +3220,6 @@ void DOS_Shell::CMD_TYPE(char * args) {
 	bool lead = false;
 	int COLS = 80;
 	if (!IS_PC98_ARCH && outcon) COLS=real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
-	BIOS_NCOLS;
 	uint8_t page=outcon?real_readb(BIOSMEM_SEG,BIOSMEM_CURRENT_PAGE):0;
 nextfile:
 	word=StripArg(args);
@@ -3998,13 +3997,19 @@ void DOS_Shell::CMD_ATTRIB(char *args){
 		else if (!strcasecmp(arg1, "-H")) subh=true;
 		else if (!strcasecmp(arg1, "-R")) subr=true;
 		else if (*arg1) {
+			/* A guest path this long cannot resolve, DOS_MakeName refusing beyond DOS_PATHLENGTH:
+			 * it is refused here rather than copied into a buffer that does not hold it. */
+			if (strlen(arg1) >= sizeof(sfull)) {
+				WriteOut(MSG_Get("SHELL_ILLEGAL_PATH"));
+				return;
+			}
 			strcpy(sfull, arg1);
 			if (uselfn&&strchr(sfull, '*')) {
 				char * find_last;
 				find_last=strrchr_dbcs(sfull,'\\');
 				if (find_last==NULL) find_last=sfull;
 				else find_last++;
-				if (sfull[strlen(sfull)-1]=='*'&&strchr(find_last, '.')==NULL) strcat(sfull, ".*");
+				if (sfull[strlen(sfull)-1]=='*'&&strchr(find_last, '.')==NULL&&strlen(sfull)+3<=sizeof(sfull)) strcat(sfull, ".*");
 			}
 		}
 	} while (*args);
@@ -4013,6 +4018,11 @@ void DOS_Shell::CMD_ATTRIB(char *args){
 	args = ExpandDot(sfull,buffer, CROSS_LEN, false);
 	StripSpaces(args);
 	if (!drive_mounted(args)) {
+		/* The name the path was checked as: DOS_MakeName drops a path's quotes, and MS-DOS
+		 * prints that name with the quotes gone. */
+		char *last = args;
+		for (char *scan = args; *scan; scan++) if (*scan != '"') *last++ = *scan;
+		*last = 0;
 		WriteOut(MSG_Get("SHELL_ILLEGAL_PATH_NAME"), args);
 		return;
 	}

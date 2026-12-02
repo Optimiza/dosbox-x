@@ -25,6 +25,7 @@
 #include "inout.h"
 #include "mem.h"
 #include "regs.h"
+#include "../ints/int10.h"
 #include <cstdlib>
 
 /* do not issue CPU-side I/O here -- this code emulates functions that the GDC itself carries out, not on the CPU */
@@ -34,11 +35,65 @@ extern bool vga_enable_3C6_ramdac;
 extern bool vga_sierra_lock_565;
 
 extern unsigned int vbe_window_granularity;
+extern bool tseng_extension_key;
+
+/* The Tseng KEY: the extended registers can be written only after 03h was written to 3BFh and then A0h to
+ * 3D8h (3B8h if the CRTC is at 3B4h). 29h written there locks them again. The Tseng BIOSes unlock them
+ * for a mode set and lock them at the end (ET4000 V8.01X: 1038h/1050h, ET3000 V8.00X: 6D9h). Protected:
+ * ET4000 CRTC above 18h except 33h and 35h (35h: CRTC 11h bit 7), TS 6, 7, ATC 16h, 17h (ET4000 data book). ET3000 CRTC 24h (the only register the
+ * ET3000 BIOS unlocks for). Only writes are locked out: the BIOSes read CRTC 37h (ET4000) and 24h (ET3000)
+ * while locked. "tseng extension key=false" keeps them unlocked. */
+static uint8_t tseng_p3bf = 0;
+static bool tseng_key_unlocked = false;
+
+static inline bool tseng_ext_unlocked(void) {
+    return tseng_key_unlocked || !tseng_extension_key;
+}
+
+static void tseng_ext_locked_access(const char *what,Bitu reg) {
+    LOG(LOG_VGAMISC,LOG_DEBUG)("Tseng: %s index %02Xh while the KEY is locked, ignored",what,(int)reg);
+}
+
+static void ET4K_6845ModeWrite(Bitu val);
+static void ET4K_6845HercWrite(uint8_t old);
+
+static void write_p3bf_tseng(Bitu port,Bitu val,Bitu iolen) {
+    (void)port;
+    (void)iolen;
+    const uint8_t old = tseng_p3bf;
+    tseng_p3bf = (uint8_t)val;
+    ET4K_6845HercWrite(old);
+}
+
+static void write_p3x8_tseng(Bitu port,Bitu val,Bitu iolen) {
+    (void)iolen;
+    /* only the port of the current CRTC address (3D8h color, 3B8h mono) */
+    if (((vga.misc_output & 1) ? 0x3d8u : 0x3b8u) != port) return;
+    if (val == 0xa0) {
+        if (tseng_p3bf == 0x03) tseng_key_unlocked = true;
+    }
+    else if (val == 0x29) {
+        tseng_key_unlocked = false;
+    }
+    /* ET4000 6845 compatibility mode: the same port is the CGA/MDA display mode control register (the KEY
+     * values are mode values too: 29h is the 80x25 text mode value of both) */
+    ET4K_6845ModeWrite(val);
+}
+
+bool Tseng_KeyUnlocked(void) {
+    return tseng_ext_unlocked();
+}
+
+static void Tseng_RegisterKeyPorts(void) {
+    IO_RegisterWriteHandler(0x3bf,write_p3bf_tseng,IO_MB);
+    IO_RegisterWriteHandler(0x3b8,write_p3x8_tseng,IO_MB);
+    IO_RegisterWriteHandler(0x3d8,write_p3x8_tseng,IO_MB);
+    tseng_p3bf = 0;
+    tseng_key_unlocked = false;
+}
 
 // Tseng ET4K data
 typedef struct {
-    uint8_t extensionsEnabled;
-
 // Current DAC mode
     uint8_t hicolorDACcmdmode;
 // HiColor DAC control register. See comments below. Only bits 5-7 are emulated, close to SC11485 version.
@@ -65,7 +120,7 @@ typedef struct {
     Bitu biosMode;
 } SVGA_ET4K_DATA;
 
-static SVGA_ET4K_DATA et4k = { 1,0,0,0,0,0,0,0,0,0,0, 0,0, 0,0,
+static SVGA_ET4K_DATA et4k = { 0,0,0,0,0,0,0,0,0,0, 0,0, 0,0,
                              { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, 0 };
 
 #define STORE_ET4K(port, index) \
@@ -77,11 +132,426 @@ static SVGA_ET4K_DATA et4k = { 1,0,0,0,0,0,0,0,0,0,0, 0,0, 0,0,
     case 0x##index: \
         return et4k.store_##port##_##index;
 
+/* ET4000 6845 compatibility (CRTC 34h bit 7; ET4000 data book 2.2.5, 4.2.1 and table 4.3-5). The program loads the
+ * VGA registers with the setup values of table 4.3-5 (odd/even text layout at B8000h/B0000h, CRTC 17h A0h) and
+ * sets CRTC 34h bit 7. Then CRTC indexes 0-8 are the 6845 registers R0-R8, kept here apart from the VGA registers
+ * (R9-R15 are CRTC 09h-0Fh, which mean the same on the VGA), 3D8h/3B8h is the CGA/MDA display mode control
+ * register (CGA text, 320x200 4-color, 640x200 2-color; MDA text, Hercules 720x348 graphics with 3BFh bit 1 and
+ * the second page at B8000h), 3D9h the CGA color select register and 3DEh the AT&T mode control register (bit 0
+ * double scan, with CRTC 34h bits 6 and 7). With the BDA 0487h bit 4 set the Tseng BIOS passes INT 10h to the
+ * system BIOS (INT 42h), which sets the CGA/MDA modes on these registers (Tseng TVDIAG "Set CGA/MDA mode").
+ *
+ * Approximations: the board's translation ROM (CRTC 34h bits 4-5), which rewrites the 6845 values for a VGA
+ * monitor, is not available. With CRTC 34h bit 5 set the display runs at the VGA rates (31.5kHz, 70Hz) instead,
+ * without it at the 6845 timing (CGA 15.7kHz, MDA 18.4kHz). The display enable bit of the mode register, the AT&T
+ * font/page/underline bits, the NMI on mode register writes (Feature Control bit 7) and the MDA underline are
+ * not emulated. In EGA/VGA modes with the translation ROM enabled for writes, EGA timings (below 400 lines) run at
+ * the VGA rates too (ET4K_6845GetTiming). */
+static struct {
+    uint8_t reg[9];     /* 6845 R0-R8 */
+    uint8_t mode;       /* display mode control, 3D8h (color) or 3B8h (mono) */
+    uint8_t color;      /* color select, 3D9h */
+    uint8_t att;        /* AT&T mode control, 3DEh */
+} et4k6845 = { {0,0,0,0,0,0,0,0,0},0,0,0 };
+
+bool ET4K_6845Active(void) {
+    return svgaCard == SVGA_TsengET4K && (et4k.store_3d4_34 & 0x80u);
+}
+
+static inline bool et4k6845_mono(void) {
+    return !(vga.misc_output & 1u);
+}
+
+bool ET4K_6845DoubleScan(void) {
+    /* 3DEh bit 0 takes effect with CRTC 34h bits 6 and 7 set, in color mode */
+    return ET4K_6845Active() && (et4k.store_3d4_34 & 0x40u) && (et4k6845.att & 1u) && !et4k6845_mono();
+}
+
+uint8_t ET4K_6845ModeReg(void) {
+    return et4k6845.mode;
+}
+
+uint8_t ET4K_6845ColorReg(void) {
+    return et4k6845.color;
+}
+
+/* one character row of the 6845 is R1 characters of two bytes (the VGA renderers count in plane addresses, the
+ * same as CGA byte addresses here) */
+Bitu ET4K_6845RowAdd(void) {
+    return (Bitu)et4k6845.reg[1] * 2u;
+}
+
+/* Hercules second page at B8000h: memory map B0000h-BFFFFh */
+bool ET4K_6845HercPage2(void) {
+    return ET4K_6845Active() && et4k6845_mono() && (tseng_p3bf & 2u);
+}
+
+bool ET4K_6845CrtcWrite(Bitu reg,Bitu val) {
+    if (reg > 8u || !ET4K_6845Active()) return false;
+    if (et4k6845.reg[reg] != (uint8_t)val) {
+        et4k6845.reg[reg] = (uint8_t)val;
+        VGA_StartResize();
+    }
+    return true;
+}
+
+bool ET4K_6845CrtcRead(Bitu reg,Bitu &val) {
+    if (reg > 8u || !ET4K_6845Active()) return false;
+    val = et4k6845.reg[reg];
+    return true;
+}
+
+/* the display mode, and the row scan counter replacing address bit 13 (CGA graphics) and 14 (Hercules graphics),
+ * from the mode register instead of CRTC 17h */
+static bool ET4K_6845DetermineMode(void) {
+    if (!ET4K_6845Active()) return false;
+    const uint8_t m = et4k6845.mode;
+    VGAModes nm;
+    if (et4k6845_mono()) nm = (m & 0x02u) ? M_HERC_GFX : M_TEXT;
+    else nm = (m & 0x02u) ? ((m & 0x10u) ? M_CGA2 : M_CGA4) : M_TEXT;
+    vga.tandy.line_mask = (nm == M_HERC_GFX) ? 3u : ((nm == M_TEXT) ? 0u : 1u);
+    vga.tandy.line_shift = vga.tandy.line_mask ? 13u : 0u;
+    vga.tandy.addr_mask = ~0u & ~(vga.tandy.line_mask << 13u);
+    if (nm == M_TEXT && (((vga.attr.mode_control & 0x08u) != 0) != ((m & 0x20u) != 0)))
+        VGA_SetBlinking((m & 0x20u) ? 1 : 0);
+    VGA_SetMode(nm);
+    return true;
+}
+
+/* CRTC 17h written: keep the 6845 interleave */
+void ET4K_6845Refresh(void) {
+    ET4K_6845DetermineMode();
+}
+
+/* CRTC 34h bit 7 changed */
+static void ET4K_6845Switch(void) {
+    if (!ET4K_6845Active()) {
+        /* back to the VGA: the interleave of CRTC 17h */
+        vga.tandy.line_mask = (~vga.crtc.mode_control) & 3u;
+        vga.tandy.line_shift = vga.tandy.line_mask ? 13u : 0u;
+        vga.tandy.addr_mask = ~0u & ~(vga.tandy.line_mask << 13u);
+    }
+    for (uint8_t i=0;i < 0x10;i++) VGA_ATTR_SetPalette(i,vga.attr.palette[i]); /* color plane enable */
+    VGA_DetermineMode();
+    VGA_SetupHandlers();
+    VGA_CheckScanLength();
+    VGA_StartResize();
+}
+
+static void ET4K_6845ModeWrite(Bitu val) {
+    if (!ET4K_6845Active() || et4k6845.mode == (uint8_t)val) return;
+    const uint8_t old = et4k6845.mode;
+    et4k6845.mode = (uint8_t)val;
+    ET4K_6845DetermineMode();
+    if ((old ^ val) & 0x80u) VGA_SetupHandlers(); /* Hercules page select */
+    VGA_CheckScanLength();
+    VGA_StartResize();
+}
+
+static void ET4K_6845HercWrite(uint8_t old) {
+    if (ET4K_6845Active() && et4k6845_mono() && ((old ^ tseng_p3bf) & 2u)) VGA_SetupHandlers();
+}
+
+static void write_p3d9_et4k(Bitu port,Bitu val,Bitu iolen) {
+    (void)port;
+    (void)iolen;
+    if (ET4K_6845Active()) et4k6845.color = (uint8_t)val;
+}
+
+static void write_p3de_et4k(Bitu port,Bitu val,Bitu iolen) {
+    (void)port;
+    (void)iolen;
+    if (!ET4K_6845Active() || (vga.misc_output & 1u) == 0) return; /* a color mode register */
+    const uint8_t old = et4k6845.att;
+    et4k6845.att = (uint8_t)val;
+    if ((old ^ val) & 1u) VGA_StartResize();
+}
+
+/* the mode register reads back, bit 6 is 3BFh bit 1 */
+static Bitu read_p3x8_et4k(Bitu port,Bitu iolen) {
+    (void)iolen;
+    if (!ET4K_6845Active() || ((vga.misc_output & 1u) ? 0x3d8u : 0x3b8u) != port) return 0xff;
+    return (Bitu)((et4k6845.mode & 0xbfu) | ((tseng_p3bf & 2u) << 5u));
+}
+
+/* 6845 timing. R3 bits 0-3 is the horizontal sync width (0 = 16), the vertical sync is 16 lines. CGA: 14.318MHz,
+ * 8 dots per character in 80x25 text, else 16 (40x25 text, graphics: two bytes per character); MDA: 16.257MHz,
+ * 9 dots in text, 16 in Hercules graphics. The AT&T double scan doubles each scan line at twice the rate. With
+ * the translation ROM enabled for writes (CRTC 34h bit 5) the board drives a VGA monitor: approximated by the VGA
+ * rates (31.47kHz, 449 lines up to 400 displayed lines, 525 above) since the translation ROM is not available. */
+bool ET4K_6845GetTiming(Bitu &htotal,Bitu &hdend,Bitu &hbstart,Bitu &hbend,Bitu &hrstart,Bitu &hrend,
+    Bitu &vtotal,Bitu &vdend,Bitu &vbstart,Bitu &vbend,Bitu &vrstart,Bitu &vrend,Bitu &clock,Bitu &oscclock) {
+    if (svgaCard != SVGA_TsengET4K) return false;
+    if (!ET4K_6845Active()) {
+        /* EGA/VGA mode with the translation ROM enabled for writes (Tseng TVDIAG "Set EGA mode": CRTC 34h 21h, the
+         * Tseng BIOS then sets the EGA 350-line values for the translation ROM to convert for a VGA monitor):
+         * EGA frames (below 400 lines) at the VGA rates, blanking from the display end (the EGA blanking end
+         * register has fewer bits) */
+        if (!(et4k.store_3d4_34 & 0x20u) || vtotal >= 400u || htotal == 0u || clock == 0u) return false;
+        const Bitu div = (oscclock >= clock) ? (oscclock / clock) : 1u;
+        vtotal = 449u;
+        if (vdend > vtotal) vdend = vtotal;
+        vbstart = vdend;
+        vbend = vtotal;
+        vrstart = vdend + (vtotal - vdend) / 4u;
+        vrend = vrstart + 2u;
+        clock = 31469u * htotal;
+        oscclock = clock * div;
+        return true;
+    }
+    const uint8_t *r = et4k6845.reg;
+    const uint8_t m = et4k6845.mode;
+    const Bitu rows = (vga.crtc.maximum_scan_line & 0x1fu) + 1u;
+
+    htotal = (Bitu)r[0] + 1u;
+    hdend = r[1];
+    if (hdend > htotal) hdend = htotal;
+    hbstart = hdend;
+    hbend = htotal;
+    hrstart = r[2];
+    hrend = hrstart + ((r[3] & 0x0fu) ? (Bitu)(r[3] & 0x0fu) : 16u);
+
+    vtotal = ((Bitu)(r[4] & 0x7fu) + 1u) * rows + (r[5] & 0x1fu);
+    vdend = (Bitu)(r[6] & 0x7fu) * rows;
+    vrstart = (Bitu)(r[7] & 0x7fu) * rows;
+    if (vdend > vtotal) vdend = vtotal;
+    vrend = vrstart + 16u;
+    vbstart = vdend;
+    vbend = vtotal;
+
+    if (et4k6845_mono()) {
+        oscclock = 16257000;
+        clock = oscclock / ((m & 0x02u) ? 16u : 9u);
+    }
+    else {
+        oscclock = 14318180;
+        clock = oscclock / (((m & 0x03u) == 0x01u) ? 8u : 16u);
+    }
+
+    if (ET4K_6845DoubleScan()) {
+        vtotal *= 2u;   vdend *= 2u;
+        vbstart *= 2u;  vbend *= 2u;
+        vrstart *= 2u;  vrend *= 2u;
+        clock *= 2u;    oscclock *= 2u;
+    }
+
+    if (et4k.store_3d4_34 & 0x20u) {
+        const Bitu lines = (vdend > 400u) ? 525u : 449u;
+        if (vdend < lines) {
+            vtotal = lines;
+            vbstart = vdend;
+            vbend = vtotal;
+            vrstart = vdend + (lines - vdend) / 4u;
+            vrend = vrstart + 2u;
+        }
+        const Bitu div = oscclock / clock; /* dots per character */
+        clock = 31469u * htotal;
+        oscclock = clock * div;
+    }
+    return true;
+}
+
 // Tseng ET4K implementation
+/* Register values the Tseng Labs BIOSes program for their extended modes, read back from the ET4000 BIOS
+ * V8.01X (1993) and the ET3000 BIOS V8.00X (1989) on DOSBox-X. DOSBox-X's own BIOS programs the same values.
+ * ext[] are the extended CRTC registers 31h-36h,3Fh (ET4000) or 1Bh-1Eh,23h-25h (ET3000). */
+struct TsengModeRegs {
+    uint8_t     mode;
+    uint8_t     misc;
+    uint8_t     seq[4];         /* 1-4 */
+    uint8_t     crtc[25];
+    uint8_t     gfx[9];
+    uint8_t     attr[16];       /* palette */
+    uint8_t     attr10;
+    uint8_t     ext[7];
+    uint8_t     seq6,seq7;
+    uint8_t     attr16,attr17;
+    uint8_t     segment;        /* 3CDh */
+};
+
+static const uint8_t et4k_ext_crtc[7] = { 0x31,0x32,0x33,0x34,0x35,0x36,0x3f };
+static const uint8_t et3k_ext_crtc[7] = { 0x1b,0x1c,0x1d,0x1e,0x23,0x24,0x25 };
+
+static const TsengModeRegs et4k_mode_regs[] = {
+	{ 0x21, 0xE3, {0x01,0x03,0x00,0x02},
+	  {0x9f,0x83,0x84,0x82,0x8c,0x9f,0xfa,0x1f,0x00,0x47,0x06,0x07,0x00,0x00,0x00,0x00,0xe3,0x85,0xdf,0x42,0x1f,0xe2,0xf8,0xa3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x10,0x0e,0x00,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x08,
+	  {0x00,0x28,0x00,0x0a,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+	{ 0x22, 0x63, {0x01,0x03,0x00,0x03},
+	  {0x9f,0x83,0x84,0x82,0x8b,0x80,0xb2,0x1f,0x00,0x48,0x07,0x08,0x00,0x00,0x00,0x00,0x94,0x86,0x8b,0x42,0x1f,0x8f,0xaf,0xa3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x10,0x0e,0x00,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x08,
+	  {0x00,0x28,0x00,0x0a,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+	{ 0x23, 0x63, {0x01,0x03,0x00,0x03},
+	  {0x9f,0x83,0x84,0x82,0x8b,0x80,0xb2,0x1f,0x00,0x4f,0x0d,0x0e,0x00,0x00,0x00,0x00,0x96,0x88,0x8f,0x42,0x1f,0x93,0xaf,0xa3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x10,0x0e,0x00,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x08,
+	  {0x00,0x28,0x00,0x0a,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+	{ 0x24, 0x63, {0x01,0x03,0x00,0x03},
+	  {0x9f,0x83,0x84,0x82,0x8b,0x80,0xb2,0x1f,0x00,0x4d,0x0b,0x0c,0x00,0x00,0x00,0x00,0x92,0x84,0x87,0x42,0x1f,0x8f,0xab,0xa3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x10,0x0e,0x00,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x08,
+	  {0x00,0x28,0x00,0x0a,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+	{ 0x25, 0xE3, {0x01,0x0f,0x00,0x06},
+	  {0x5f,0x4f,0x50,0x02,0x54,0x80,0x0b,0x3e,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0xea,0x8c,0xdf,0x28,0x00,0xe7,0x04,0xe3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x01,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+	{ 0x26, 0xE7, {0x00,0x03,0x00,0x02},
+	  {0x5f,0x4f,0x50,0x02,0x55,0x81,0x0b,0x3e,0x00,0x47,0x06,0x07,0x00,0x00,0x00,0x00,0xea,0x8c,0xdf,0x28,0x1f,0xe7,0x04,0xa3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x10,0x0e,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x0C,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+	{ 0x29, 0xEF, {0x01,0x0f,0x00,0x06},
+	  {0x7a,0x63,0x64,0x1d,0x68,0x9a,0x78,0xf0,0x00,0x60,0x00,0x00,0x00,0x00,0x00,0x00,0x5c,0x8e,0x57,0x32,0x00,0x5b,0x75,0xc3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x01,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+	{ 0x2A, 0xEF, {0x01,0x03,0x00,0x03},
+	  {0x7a,0x63,0x64,0x1d,0x69,0x9b,0x78,0xf0,0x00,0x6e,0x0c,0x0d,0x00,0x00,0x00,0x00,0x5c,0x8e,0x57,0x32,0x1f,0x5b,0x75,0xa3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x10,0x0e,0x00,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x08,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+	{ 0x2D, 0xA3, {0x01,0x0f,0x00,0x0e},
+	  {0x5f,0x4f,0x50,0x82,0x54,0x80,0xbf,0x1f,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x83,0x85,0x5d,0x50,0x60,0x63,0xba,0xab,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x40,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x01,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+	{ 0x2E, 0xE3, {0x01,0x0f,0x00,0x0e},
+	  {0x5f,0x4f,0x50,0x82,0x54,0x80,0x0b,0x3e,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0xea,0x8c,0xdf,0x50,0x60,0xe7,0x04,0xab,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x40,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x01,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+	{ 0x2F, 0x63, {0x01,0x0f,0x00,0x0e},
+	  {0x5f,0x4f,0x50,0x82,0x54,0x80,0xbf,0x1f,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x9c,0x8e,0x8f,0x50,0x60,0x96,0xb9,0xab,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x40,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x01,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+	{ 0x30, 0xEF, {0x01,0x0f,0x00,0x0e},
+	  {0x7a,0x63,0x64,0x1d,0x68,0x9a,0x78,0xf0,0x00,0x60,0x00,0x00,0x00,0x00,0x00,0x00,0x5c,0x8e,0x57,0x64,0x60,0x5b,0x75,0xab,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x40,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x01,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xFC, 0x00,0x00, 0x00 },
+};
+
+static const TsengModeRegs et3k_mode_regs[] = {
+	{ 0x22, 0xA7, {0x03,0x03,0x00,0x03},
+	  {0x97,0x83,0x84,0x1a,0x8d,0x16,0x76,0x1f,0x00,0x47,0x06,0x07,0x00,0x00,0x00,0x00,0x66,0xa8,0x5f,0x42,0x1f,0x62,0x75,0xa3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x10,0x0e,0x00,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x08,
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, 0x00,0xA8, 0x00,0x00, 0x40 },
+	{ 0x23, 0xA7, {0x03,0x03,0x00,0x03},
+	  {0x97,0x83,0x84,0x1a,0x8d,0x16,0x77,0x1f,0x00,0x4d,0x0b,0x0c,0x00,0x00,0x00,0x00,0x64,0xa6,0x5d,0x42,0x1f,0x60,0x75,0xa3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x10,0x0e,0x00,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x08,
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, 0x00,0xA8, 0x00,0x00, 0x40 },
+	{ 0x24, 0xA7, {0x03,0x03,0x00,0x03},
+	  {0x97,0x83,0x84,0x1a,0x8d,0x16,0x7a,0x1f,0x00,0x4c,0x0b,0x0c,0x00,0x00,0x00,0x00,0x6e,0xa0,0x6b,0x42,0x1f,0x6c,0x7a,0xa3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x10,0x0e,0x00,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x08,
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, 0x00,0xA8, 0x00,0x00, 0x40 },
+	{ 0x25, 0xE3, {0x03,0x0f,0x00,0x06},
+	  {0x5f,0x4f,0x50,0x02,0x54,0xc0,0x0b,0x3e,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0xea,0xac,0xdf,0x28,0x00,0xe7,0x04,0xe3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x01,
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, 0x00,0xA8, 0x00,0x00, 0x40 },
+	{ 0x26, 0xE3, {0x03,0x03,0x00,0x02},
+	  {0x5f,0x4f,0x50,0x02,0x54,0xc0,0x0b,0x3e,0x00,0x47,0x06,0x07,0x00,0x00,0x00,0x00,0xea,0xac,0xdf,0x28,0x1f,0xe7,0x04,0xa3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x10,0x0e,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x14,0x07,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f}, 0x00,
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, 0x00,0xA8, 0x00,0x00, 0x40 },
+	{ 0x2D, 0xA3, {0x03,0x0f,0x00,0x06},
+	  {0x5e,0x4f,0x50,0x01,0x54,0x9f,0xc0,0x1f,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x84,0xa6,0x5d,0x28,0x00,0x69,0xb6,0xc3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x40,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x41,
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, 0x00,0xA8, 0x10,0x00, 0x40 },
+	{ 0x2E, 0xE3, {0x03,0x0f,0x00,0x06},
+	  {0x5e,0x4f,0x50,0x01,0x54,0x9f,0x0b,0x3e,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0xeb,0xad,0xdf,0x28,0x00,0xe4,0x08,0xc3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x40,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x41,
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, 0x00,0xA8, 0x10,0x00, 0x40 },
+	{ 0x37, 0x2B, {0x01,0x0f,0x00,0x06},
+	  {0x4e,0x3f,0x40,0x11,0x44,0x0f,0x26,0xfd,0x00,0x60,0x00,0x00,0x00,0x00,0x00,0x00,0x02,0xa4,0xff,0x20,0x00,0x04,0x23,0xc3,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x01,
+	  {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, 0x00,0xE8, 0x10,0x00, 0x00 },
+};
+
+/* The HiColor modes (Sierra DAC) of the ET4000 BIOS V8.01X, INT 10h AX=10F0h: double horizontal timing with
+ * TS index 7 bit 6 clear (twice the dot clock) except in 320x200 */
+static const TsengModeRegs et4k_hicolor_mode_regs[] = {
+	{ 0x2D, 0xA3, {0x01,0x0f,0x00,0x0e},
+	  {0xc3,0x9f,0xa1,0x85,0xa7,0x1f,0xbf,0x1f,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x83,0x85,0x5d,0xa0,0x60,0x63,0xba,0xab,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x40,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x01,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xBC, 0x80,0x00, 0x00 },
+	{ 0x2E, 0xE3, {0x01,0x0f,0x00,0x0e},
+	  {0xc3,0x9f,0xa1,0x85,0xa7,0x1f,0x0b,0x3e,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0xea,0x8c,0xdf,0xa0,0x60,0xe7,0x04,0xab,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x40,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x01,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xBC, 0x80,0x00, 0x00 },
+	{ 0x2F, 0x63, {0x01,0x0f,0x00,0x0e},
+	  {0xc3,0x9f,0xa1,0x85,0xa7,0x1f,0xbf,0x1f,0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x9c,0x8e,0x8f,0xa0,0x60,0x96,0xb9,0xab,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x40,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x01,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xBC, 0x80,0x00, 0x00 },
+	{ 0x30, 0xEF, {0x01,0x0f,0x00,0x0e},
+	  {0xf9,0xc7,0xc9,0x9b,0xcf,0x8f,0x78,0xf0,0x00,0x60,0x00,0x00,0x00,0x00,0x00,0x00,0x5c,0x8e,0x57,0xc8,0x60,0x5b,0x75,0xab,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x40,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x01,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xBC, 0x80,0x00, 0x00 },
+	{ 0x13, 0x63, {0x01,0x0f,0x00,0x0e},
+	  {0x5f,0x4f,0x50,0x82,0x54,0x80,0xbf,0x1f,0x00,0x41,0x00,0x00,0x00,0x00,0x00,0x00,0x9c,0x8e,0x8f,0x50,0x60,0x96,0xb9,0xab,0xff},
+	  {0x00,0x00,0x00,0x00,0x00,0x40,0x05,0x0f,0xff},
+	  {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f}, 0x01,
+	  {0x00,0x28,0x00,0x08,0x00,0x43,0x00}, 0x00,0xFC, 0x80,0x00, 0x00 },
+};
+
+static const TsengModeRegs *Tseng_FindModeRegs(const TsengModeRegs *list,size_t count,Bitu mode) {
+    for (size_t i=0;i < count;i++) {
+        if (list[i].mode == mode) return &list[i];
+    }
+    return NULL;
+}
+
+/* Program a mode the way the Tseng BIOS does. The VGA registers were written by INT 10h from the mode table,
+ * this replaces the timings, clock and the extended registers. */
+static void Tseng_WriteModeRegs(Bitu crtc_base,const TsengModeRegs *m,const uint8_t *ext_crtc) {
+    IO_Write(0x3C4,0x00); IO_Write(0x3C5,0x01); /* synchronous reset */
+    IO_Write(0x3C2,m->misc);
+    for (unsigned int i=0;i < 4;i++) { IO_Write(0x3C4,i+1u); IO_Write(0x3C5,m->seq[i]); }
+    IO_Write(0x3C4,0x06); IO_Write(0x3C5,m->seq6);
+    IO_Write(0x3C4,0x07); IO_Write(0x3C5,m->seq7);
+    IO_Write(0x3C4,0x00); IO_Write(0x3C5,0x03);
+
+    IO_Write(crtc_base,0x11); IO_Write(crtc_base+1u,IO_Read(crtc_base+1u) & 0x7Fu); /* unlock */
+    /* the extended registers first: CRTC 11h bit 7 write protects ET4000 CRTC 35h */
+    for (unsigned int i=0;i < 7;i++) { IO_Write(crtc_base,ext_crtc[i]); IO_Write(crtc_base+1u,m->ext[i]); }
+    for (unsigned int i=0;i < 25;i++) { IO_Write(crtc_base,i); IO_Write(crtc_base+1u,m->crtc[i]); }
+    for (unsigned int i=0;i < 9;i++) { IO_Write(0x3CE,i); IO_Write(0x3CF,m->gfx[i]); }
+
+    IO_Read(crtc_base+6u);
+    /* attr[] (the palette) is not written: it goes with the BIOS's DAC load, INT 10h sets both */
+    IO_Write(0x3C0,0x10); IO_Write(0x3C0,m->attr10);
+    IO_Write(0x3C0,0x16); IO_Write(0x3C0,m->attr16);
+    IO_Write(0x3C0,0x17); IO_Write(0x3C0,m->attr17);
+    IO_Write(0x3C0,0x20);
+
+    IO_Write(0x3CD,m->segment);
+}
+
 void write_p3d5_et4k(Bitu reg,Bitu val,Bitu iolen) {
     (void)iolen;//UNUSED
-    if(!et4k.extensionsEnabled && reg!=0x33)
+    // ET4000 data book: the KEY protects CRTC indexes above 18h except 33h and 35h; 35h is protected by
+    // CRTC 11h bit 7 like the VGA timing registers
+    if (reg == 0x35) {
+        if (vga.crtc.read_only) return;
+    }
+    else if (!tseng_ext_unlocked() && reg!=0x33) {
+        tseng_ext_locked_access("CRTC write",reg);
         return;
+    }
 
     switch(reg) {
     /*
@@ -120,8 +590,13 @@ void write_p3d5_et4k(Bitu reg,Bitu val,Bitu iolen) {
            6  Enable double scan in AT&T compatibility mode if set
            7  Enable 6845 compatibility if set
     */
-    // TODO: Bit 6 may have effect on emulation
-    STORE_ET4K(3d4, 34);
+    case 0x34: {
+        const Bitu old = et4k.store_3d4_34;
+        et4k.store_3d4_34 = val;
+        if ((old ^ val) & 0x80u) ET4K_6845Switch();
+        else if ((old ^ val) & 0x60u) VGA_StartResize(); /* AT&T double scan, translation (6845 timing) */
+        break;
+    }
 
     case 0x35:
     /*
@@ -208,8 +683,6 @@ void write_p3d5_et4k(Bitu reg,Bitu val,Bitu iolen) {
 
 Bitu read_p3d5_et4k(Bitu reg,Bitu iolen) {
     (void)iolen;//UNUSED
-    if (!et4k.extensionsEnabled && reg!=0x33)
-        return 0x0;
     switch(reg) {
     RESTORE_ET4K(3d4, 31);
     RESTORE_ET4K(3d4, 32);
@@ -228,6 +701,10 @@ Bitu read_p3d5_et4k(Bitu reg,Bitu iolen) {
 
 void write_p3c5_et4k(Bitu reg,Bitu val,Bitu iolen) {
     (void)iolen;//UNUSED
+    if (!tseng_ext_unlocked()) {
+        tseng_ext_locked_access("TS write",reg);
+        return;
+    }
     switch(reg) {
     /*
     3C4h index  6  (R/W): TS State Control
@@ -242,7 +719,15 @@ void write_p3c5_et4k(Bitu reg,Bitu val,Bitu iolen) {
     STORE_ET4K(3c4, 06);
     // 3C4h index  7  (R/W): TS Auxiliary Mode
     // Unlikely to be used by games (things like ROM enable/disable and emulation of VGA vs EGA)
-    STORE_ET4K(3c4, 07);
+    case 0x07:
+        if ((et4k.store_3c4_07 ^ val) & 0x40) {
+            et4k.store_3c4_07 = val;
+            VGA_StartResize();
+        }
+        else {
+            et4k.store_3c4_07 = val;
+        }
+        break;
     default:
         LOG(LOG_VGAMISC,LOG_NORMAL)("VGA:SEQ:ET4K:Write to illegal index %2X", (int)reg);
         break;
@@ -282,6 +767,10 @@ Bitu read_p3cd_et4k(Bitu port,Bitu iolen) {
 
 void write_p3c0_et4k(Bitu reg,Bitu val,Bitu iolen) {
     (void)iolen;//UNUSED
+    if (!tseng_ext_unlocked()) {
+        tseng_ext_locked_access("ATC write",reg);
+        return;
+    }
     switch(reg) {
     /* 3c0 index 16h: ATC Miscellaneous
        bit 7: bypass the internal palette
@@ -346,18 +835,22 @@ These ports are used but have little if any effect on emulation:
 */
 
 static Bitu get_clock_index_et4k() {
-    // Ignoring bit 4, using "only" 16 frequencies. Looks like most implementations had only that
-    return ((vga.misc_output>>2)&3) | ((et4k.store_3d4_34<<1)&4) | ((et4k.store_3d4_31>>3)&8);
+    // Ignoring bit 4, using "only" 16 frequencies. Looks like most implementations had only that.
+    // CRTC 34h bit 0 (EMCK) inverts CS0 (ET4000 data book, VGA mode).
+    return (((vga.misc_output>>2)&3) ^ (et4k.store_3d4_34&1)) | ((et4k.store_3d4_34<<1)&4) | ((et4k.store_3d4_31>>3)&8);
 }
 
 static void set_clock_index_et4k(Bitu index) {
     // Shortwiring register reads/writes for simplicity
-    IO_Write(0x3c2, (vga.misc_output&~0x0cu)|((index&3u)<<2u));
+    IO_Write(0x3c2, (vga.misc_output&~0x0cu)|(((index^(et4k.store_3d4_34&1u))&3u)<<2u));
     et4k.store_3d4_34 = (et4k.store_3d4_34&~0x02u)|((index&4u)>>1u);
     et4k.store_3d4_31 = (et4k.store_3d4_31&~0xc0u)|((index&8u)<<3u); // (index&0x18) if 32 clock frequencies are to be supported
 }
 
+static bool et4k_clocks_doubled_get(void);
+
 void FinishSetMode_ET4K(Bitu crtc_base, VGA_ModeExtraData* modeData) {
+    tseng_key_unlocked = true; // as the Tseng BIOS: unlock, set the mode, lock
     // Note that switching to a mode always puts the DAC in 15-bit color. An extra BIOS call is necessary to switch to 16-bit color.
     // We are also forcing the mode back to work exactly the way it did on the real hardware
     if (modeData->modeNo & 0x200u) {
@@ -387,18 +880,27 @@ void FinishSetMode_ET4K(Bitu crtc_base, VGA_ModeExtraData* modeData) {
         ((modeData->ver_overflow & 0x04) >> 2) | // vbstart10
         ((modeData->ver_overflow & 0x10) >> 1) | // vretrace10 (tseng has vsync start?)
         ((modeData->ver_overflow & 0x40) >> 2);  // line_compare
+    // CRTC 35h is write protected by CRTC 11h bit 7
+    IO_Write(crtc_base,0x11);
+    const uint8_t cr11 = (uint8_t)IO_Read(crtc_base+1);
+    IO_Write(crtc_base+1,cr11 & 0x7fu);
     IO_Write(crtc_base,0x35);IO_Write(crtc_base+1,et4k_ver_overflow);
+    IO_Write(crtc_base,0x11);IO_Write(crtc_base+1,cr11);
 
     // Clear remaining ext CRTC registers
+    // Values of the Tseng BIOS in the standard VGA modes: CRTC 32h RAS/CAS 28h, 34h 08h (6845 compatibility
+    // off, clock select 2 bit), 36h 43h (16-bit display memory, refresh count 3), TS index 7 FCh
     IO_Write(crtc_base,0x31);IO_Write(crtc_base+1,0);
-    IO_Write(crtc_base,0x32);IO_Write(crtc_base+1,0);
+    IO_Write(crtc_base,0x32);IO_Write(crtc_base+1,0x28);
     IO_Write(crtc_base,0x33);IO_Write(crtc_base+1,0);
-    IO_Write(crtc_base,0x34);IO_Write(crtc_base+1,0);
-    IO_Write(crtc_base,0x36);IO_Write(crtc_base+1,0);
+    IO_Write(crtc_base,0x34);IO_Write(crtc_base+1,0x08);
+    IO_Write(crtc_base,0x36);IO_Write(crtc_base+1,0x43);
     IO_Write(crtc_base,0x37);IO_Write(crtc_base+1,0x0c|(vga.mem.memsize==1024*1024?3:vga.mem.memsize==512*1024?2:1));
     // Clear ext SEQ
     IO_Write(0x3c4,0x06);IO_Write(0x3c5,0);
-    IO_Write(0x3c4,0x07);IO_Write(0x3c5,0);
+    // TS index 7 bit 6: divide the clock by two with the doubled clock set (as the V8.0x BIOS), not with the
+    // standard clocks (as the V1.x BIOS)
+    IO_Write(0x3c4,0x07);IO_Write(0x3c5,et4k_clocks_doubled_get() ? 0xfc : 0xbc);
     // Clear ext ATTR
     IO_Write(0x3c0,0x16);IO_Write(0x3c0,0);
     IO_Write(0x3c0,0x17);IO_Write(0x3c0,0);
@@ -409,13 +911,33 @@ void FinishSetMode_ET4K(Bitu crtc_base, VGA_ModeExtraData* modeData) {
         Bitu best = 1;
         int dist = 100000000;
         for (Bitu i = 0; i < 16; i++) {
-            int cdiff = abs( static_cast<int>(target - static_cast<Bits>(et4k.clockFreq[i])) );
+            const Bitu eff = et4k_clocks_doubled_get() ? et4k.clockFreq[i] / 2u : et4k.clockFreq[i];
+            int cdiff = abs( static_cast<int>(target - static_cast<Bits>(eff)) );
             if (cdiff < dist) {
                 best = i;
                 dist = cdiff;
             }
         }
         set_clock_index_et4k(best);
+    }
+
+    // The Tseng BIOS register values for its modes. Not for 1024x768 and 1280x1024: the BIOS defaults to
+    // interlaced timings for them (43Hz), DOSBox-X keeps its non-interlaced timings.
+    {
+        const TsengModeRegs *m;
+        if (et4k.hicolorDACcommand != 0)
+            m = Tseng_FindModeRegs(et4k_hicolor_mode_regs,sizeof(et4k_hicolor_mode_regs)/sizeof(et4k_hicolor_mode_regs[0]),modeData->modeNo);
+        else
+            m = Tseng_FindModeRegs(et4k_mode_regs,sizeof(et4k_mode_regs)/sizeof(et4k_mode_regs[0]),modeData->modeNo);
+        if (m != NULL) {
+            Tseng_WriteModeRegs(crtc_base,m,et4k_ext_crtc);
+            if (!et4k_clocks_doubled_get()) {
+                // standard clocks: no divide by two; where the BIOS ran the clock undivided (HiColor) use
+                // twice the clock (indexes 8-15, CRTC 31h bit 6)
+                IO_Write(0x3c4,0x07);IO_Write(0x3c5,m->seq7 & ~0x40u);
+                if (!(m->seq7 & 0x40)) { IO_Write(crtc_base,0x31);IO_Write(crtc_base+1,(IO_Read(crtc_base+1) & 0x3fu) | 0x40u); }
+            }
+        }
     }
 
     if(svga.determine_mode)
@@ -427,9 +949,12 @@ void FinishSetMode_ET4K(Bitu crtc_base, VGA_ModeExtraData* modeData) {
 //    vga.vmemwrap = vga.mem.memsize;
 
     VGA_SetupHandlers();
+
+    tseng_key_unlocked = false; // lock the extended registers, as the Tseng BIOS does
 }
 
 void DetermineMode_ET4K() {
+    if (ET4K_6845DetermineMode()) return;
     // Special case for HiColor DAC enabled modes
     if ((et4k.hicolorDACcommand & 0xc0) == 0x80) {
         VGA_SetMode(vga_sierra_lock_565 ? M_LIN16 : M_LIN15);
@@ -470,8 +995,10 @@ void SetClock_ET4K(Bitu which,Bitu target) {
     VGA_StartResize();
 }
 
+/* TS index 7 bit 6 (MCLK/2 in the ET4000 data book) set divides the clock by two, see ET4K_SetBoardClocks */
 Bitu GetClock_ET4K() {
-    return et4k.clockFreq[get_clock_index_et4k()];
+    const Bitu clk = et4k.clockFreq[get_clock_index_et4k()];
+    return (et4k.store_3c4_07 & 0x40) ? clk / 2u : clk;
 }
 
 bool AcceptsMode_ET4K(Bitu mode) {
@@ -520,7 +1047,11 @@ void write_p3c6_et4k(Bitu port,Bitu val,Bitu iolen) {
     if (et4k.hicolorDACcmdmode <= 3) {
         write_p3c6(port, val, iolen);
     } else {
+        // Sierra HiColor DAC: only the access after four PEL mask reads reaches the command register, the next
+        // write to 3C6h is the PEL mask again (the ET4000 V8.06X BIOS writes the PEL mask after its DAC check)
         uint8_t command = val & 0xe0;
+        et4k.hicolorDACcmdmode = 0;
+        vga.dac.hidac_counter = 0;
         if (command != et4k.hicolorDACcommand) {
             et4k.hicolorDACcommand = command;
             DetermineMode_ET4K();
@@ -579,14 +1110,19 @@ bool INT10_SetVideoMode(uint16_t mode);
 void INT10Extensions_ET4K() {
     switch (reg_ax) {
     case 0x10F0: /* ET4000: SET HiColor GRAPHICS MODE */
-        if (INT10_SetVideoMode(0x200 | uint16_t(reg_bl))) {
+        /* The Tseng BIOS returns AX=0110h and leaves the current mode alone for a mode it can't set
+         * (1024x768 with 1MB) */
+        if (vga_enable_3C6_ramdac && AcceptsMode_ET4K(0x200 | uint16_t(reg_bl)) && INT10_SetVideoMode(0x200 | uint16_t(reg_bl)))
             reg_ax = 0x0010;
-        }
+        else
+            reg_ax = 0x0110;
         break;
     case 0x10F1: /* ET4000: GET DAC TYPE */
+        /* 02h: Sierra 15/16-bit HiColor DAC (Mark 2/3), as the ET4000 V8.0x BIOS reports. The emulated DAC
+         * has the 16-bit mode (command bits 7-5 = 111). */
         reg_ax = 0x0010;
         if (vga_enable_3C6_ramdac)
-            reg_bl = 0x01;
+            reg_bl = 0x02;
         else
             reg_bl = 0x00;
         break;
@@ -621,8 +1157,41 @@ void INT10Extensions_ET4K() {
 }
 
 extern bool VGA_BIOS_use_rom;
+extern std::string tseng_et4000_clocks;
+static bool et4k_bios_v1 = false;
+static bool et4k_clocks_doubled = true;
+
+/* The clock oscillators of the board (ICS2494 type clock synthesizer). TS index 7 bit 6 set divides the clock by
+ * two (GetClock_ET4K). The ET4000 V8.0x BIOSes set it in most modes and leave it clear for 1280x1024 interlaced
+ * (3Dh) and the HiColor modes: their boards have the doubled clock set, 50.35-89.8MHz, which gives the timings
+ * of the Tseng ET4000 VGA User's Guide (800x600 56Hz at 35.5kHz from 72/2MHz, 1280x1024 interlaced 48kHz
+ * from 80MHz, 1024x768 interlaced 35.5kHz from 89.8/2MHz). The Tseng VGA-4000 V1.x BIOSes leave bit 6 clear in
+ * all modes: that board has the standard clocks, 25.175-44.9MHz. Clock select bit 3 (CRTC 31h bit 6) is not
+ * on the ET4000AX, indexes 8-15 repeat 0-7 at twice the frequency. */
+void ET4K_SetBoardClocks(void) {
+    static const Bitu standard[8] = { 25175,28322,32514,36000,40000,44900,31500,37500 };
+    bool doubled;
+    if (tseng_et4000_clocks == "standard") doubled = false;
+    else if (tseng_et4000_clocks == "doubled") doubled = true;
+    else doubled = !(VGA_BIOS_use_rom && et4k_bios_v1);
+    et4k_clocks_doubled = doubled;
+    for (Bitu i=0;i < 8;i++) {
+        VGA_SetClock(i,standard[i] * (doubled ? 2u : 1u));
+        VGA_SetClock(i+8u,standard[i] * (doubled ? 4u : 2u));
+    }
+}
+
+static bool et4k_clocks_doubled_get(void) {
+    return et4k_clocks_doubled;
+}
+
+void ET4K_SetBIOSVersion1(bool v1) {
+    et4k_bios_v1 = v1;
+    if (svgaCard == SVGA_TsengET4K) ET4K_SetBoardClocks();
+}
 
 void SVGA_Setup_TsengET4K(void) {
+    Tseng_RegisterKeyPorts();
     svga.write_p3d5 = &write_p3d5_et4k;
     svga.read_p3d5 = &read_p3d5_et4k;
     svga.write_p3c5 = &write_p3c5_et4k;
@@ -640,27 +1209,18 @@ void SVGA_Setup_TsengET4K(void) {
     svga.accepts_mode = &AcceptsMode_ET4K;
     svga.setup_dac = &SetupDAC_ET4K;
     svga.int10_extensions = &INT10Extensions_ET4K;
+    et4k.store_3c4_07 = 0xfc; // power up: clock divided by two (see GetClock_ET4K)
 
-    // From the depths of X86Config, probably inexact
-    VGA_SetClock(0,CLK_25);
-    VGA_SetClock(1,CLK_28);
-    VGA_SetClock(2,32515);
-    VGA_SetClock(3,40000);
-    VGA_SetClock(4,39900);
-    VGA_SetClock(5,44700);
-    VGA_SetClock(6,31400);
-    VGA_SetClock(7,37500);
-    VGA_SetClock(8,50000);
-    VGA_SetClock(9,56500);
-    VGA_SetClock(10,64900);
-    VGA_SetClock(11,71900);
-    VGA_SetClock(12,79900);
-    VGA_SetClock(13,89600);
-    VGA_SetClock(14,62800);
-    VGA_SetClock(15,74800);
+    ET4K_SetBoardClocks();
 
     IO_RegisterReadHandler(0x3cd,read_p3cd_et4k,IO_MB);
     IO_RegisterWriteHandler(0x3cd,write_p3cd_et4k,IO_MB);
+
+    /* 6845 compatibility registers */
+    IO_RegisterReadHandler(0x3b8,read_p3x8_et4k,IO_MB);
+    IO_RegisterReadHandler(0x3d8,read_p3x8_et4k,IO_MB);
+    IO_RegisterWriteHandler(0x3d9,write_p3d9_et4k,IO_MB);
+    IO_RegisterWriteHandler(0x3de,write_p3de_et4k,IO_MB);
 
     // Default to 1M of VRAM
     if (vga.mem.memsize == 0)
@@ -714,6 +1274,10 @@ static SVGA_ET3K_DATA et3k = { 0,0,0,0,0,0,0,0,0,0, 0,0, 0,0, {0,0,0,0,0,0,0,0},
 
 void write_p3d5_et3k(Bitu reg,Bitu val,Bitu iolen) {
     (void)iolen;//UNUSED
+    if (reg == 0x24 && !tseng_ext_unlocked()) {
+        tseng_ext_locked_access("CRTC write",reg);
+        return;
+    }
     switch(reg) {
     // 3d4 index 1bh-21h: Hardware zoom control registers
     // I am not sure if there was a piece of software that used these.
@@ -768,6 +1332,7 @@ void write_p3d5_et3k(Bitu reg,Bitu val,Bitu iolen) {
           5-6  Reserved
           7  Vertical Interlace if set
     */
+        if ((et3k.store_3d4_25 ^ val) & 0x80) VGA_StartResize();
         et3k.store_3d4_25 = val;
         vga.config.line_compare = (vga.config.line_compare & 0x3ff) | ((val&0x10)<<6);
     // Abusing s3 ex_ver_overflow field. This is to be cleaned up later.
@@ -814,10 +1379,19 @@ Bitu read_p3d5_et3k(Bitu reg,Bitu iolen) {
 void write_p3c5_et3k(Bitu reg,Bitu val,Bitu iolen) {
     (void)iolen;//UNUSED
     switch(reg) {
-    // Both registers deal mostly with hardware zoom which is not implemented. Other bits
-    // seem to be useless for emulation with the exception of index 7 bit 4 (font select)
+    // Index 6 deals with hardware zoom which is not implemented.
     STORE_ET3K(3c4, 06);
-    STORE_ET3K(3c4, 07);
+    // Index 7 bit 6: two pixels per clock in the 16-color planar modes (1024x768 mode 37h), see ET3K_WidePlanar
+    case 0x07:
+        if ((et3k.store_3c4_07 ^ val) & 0x40) {
+            et3k.store_3c4_07 = val;
+            VGA_DetermineMode();
+            VGA_StartResize();
+        }
+        else {
+            et3k.store_3c4_07 = val;
+        }
+        break;
     default:
         LOG(LOG_VGAMISC,LOG_NORMAL)("VGA:SEQ:ET3K:Write to illegal index %2X", (int)reg);
         break;
@@ -870,7 +1444,17 @@ void write_p3c0_et3k(Bitu reg,Bitu val,Bitu iolen) {
     (void)iolen;//UNUSED
 // See ET4K notes.
     switch(reg) {
-    STORE_ET3K(3c0, 16);
+    // Index 16h bit 4: the high resolution 256-color mode (2Dh, 2Eh, 30h), see ET3K_PackedAddressShift
+    case 0x16:
+        if ((et3k.store_3c0_16 ^ val) & 0x10) {
+            et3k.store_3c0_16 = val;
+            VGA_DetermineMode();
+            VGA_StartResize();
+        }
+        else {
+            et3k.store_3c0_16 = val;
+        }
+        break;
     STORE_ET3K(3c0, 17);
     default:
         LOG(LOG_VGAMISC,LOG_NORMAL)("VGA:ATTR:ET3K:Write to illegal index %2X", (int)reg);
@@ -914,6 +1498,7 @@ static void set_clock_index_et3k(Bitu index) {
 }
 
 void FinishSetMode_ET3K(Bitu crtc_base, VGA_ModeExtraData* modeData) {
+    tseng_key_unlocked = true; // as the Tseng BIOS: unlock, set the mode, lock
     et3k.biosMode = modeData->modeNo;
 
     IO_Write(0x3cd, 0x40); // both banks to 0, 64K bank size
@@ -938,7 +1523,7 @@ void FinishSetMode_ET3K(Bitu crtc_base, VGA_ModeExtraData* modeData) {
     IO_Write(crtc_base,0x24);IO_Write(crtc_base+1,0);
     // Clear ext SEQ
     IO_Write(0x3c4,0x06);IO_Write(0x3c5,0);
-    IO_Write(0x3c4,0x07);IO_Write(0x3c5,0x40); // 0 in this register breaks WHATVGA
+    IO_Write(0x3c4,0x07);IO_Write(0x3c5,0xa8); // value of the Tseng BIOS: VGA compatible, ROM C000-C7FF
     // Clear ext ATTR
     IO_Write(0x3c0,0x16);IO_Write(0x3c0,0);
     IO_Write(0x3c0,0x17);IO_Write(0x3c0,0);
@@ -958,6 +1543,22 @@ void FinishSetMode_ET3K(Bitu crtc_base, VGA_ModeExtraData* modeData) {
         set_clock_index_et3k(best);
     }
 
+    const TsengModeRegs *m = Tseng_FindModeRegs(et3k_mode_regs,sizeof(et3k_mode_regs)/sizeof(et3k_mode_regs[0]),modeData->modeNo);
+    if (m != NULL) {
+        Tseng_WriteModeRegs(crtc_base,m,et3k_ext_crtc);
+    }
+    else if (CurMode->type == M_LIN8 && modeData->modeNo > 0x13) {
+        // Other 256-color modes (800x600, mode 30h, not in the Tseng ET3000 BIOS) the way the BIOS sets up
+        // 2Dh and 2Eh: high resolution 256-color mode (ATC 16h bit 4), chain 4 off, byte mode, half offset
+        IO_Write(0x3c4,0x04);IO_Write(0x3c5,0x06);
+        IO_Write(crtc_base,0x13);IO_Write(crtc_base+1,(uint8_t)(IO_Read(crtc_base+1) >> 1));
+        IO_Write(crtc_base,0x14);IO_Write(crtc_base+1,0x00);
+        IO_Write(crtc_base,0x17);IO_Write(crtc_base+1,0xc3);
+        IO_Read(crtc_base+6u);
+        IO_Write(0x3c0,0x16);IO_Write(0x3c0,0x10);
+        IO_Write(0x3c0,0x20);
+    }
+
     if (svga.determine_mode)
         svga.determine_mode();
 
@@ -967,18 +1568,47 @@ void FinishSetMode_ET3K(Bitu crtc_base, VGA_ModeExtraData* modeData) {
 //    vga.vmemwrap = vga.mem.memsize;
 
     VGA_SetupHandlers();
+
+    tseng_key_unlocked = false; // lock the extended registers, as the Tseng BIOS does
+}
+
+/* ET3000 high resolution 256-color mode (BIOS modes 2Dh, 2Eh, 30h): 256 colors (graphics controller mode
+ * register bit 6) with ATC index 16h bit 4. One 8-bit pixel per dot clock, the CRTC fetches 8 bytes per
+ * address (the offset register counts 16 bytes, the start address 8), and the CPU sees the memory as linear
+ * bytes although the BIOS leaves chain 4 off. (Tseng ET3000 BIOS register values, WHATVGA IDVGA.PAS.) */
+static inline bool et3k_hires256(void) {
+    return (vga.attr.mode_control & 1) && (vga.gfx.mode & 0x40) && (et3k.store_3c0_16 & 0x10);
+}
+
+unsigned int ET3K_PackedAddressShift(void) {
+    return (svgaCard == SVGA_TsengET3K && et3k_hires256()) ? 1u : 0u;
+}
+
+bool ET3K_LinearCPU(void) {
+    return svgaCard == SVGA_TsengET3K && et3k_hires256();
+}
+
+/* ET3000 TS index 7 bit 6 in the 16-color planar modes (1024x768 mode 37h): two pixels per dot clock, so 16
+ * pixels and two planar addresses per character clock (WHATVGA IDVGA.PAS doubles pixels and address units) */
+/* ET3000 CRTC 25h bit 7: interlace. The Tseng ET3000 BIOS programs the vertical timing per field (its interlaced
+ * 1024x768 mode 37h: 409 lines, 384 shown); the ET4000 is programmed for the whole frame (ET4000 data book). */
+bool ET3K_Interlaced(void) {
+    return svgaCard == SVGA_TsengET3K && (et3k.store_3d4_25 & 0x80);
+}
+
+bool ET3K_WidePlanar(void) {
+    return svgaCard == SVGA_TsengET3K && (vga.attr.mode_control & 1) && !(vga.gfx.mode & 0x40) && (et3k.store_3c4_07 & 0x40);
 }
 
 void DetermineMode_ET3K() {
-    // Close replica from the base implementation. It will stay here
-    // until I figure a way to either distinguish M_VGA and M_LIN8 or
-    // merge them.
+    /* Decided from the registers, so modes set by a Tseng ROM BIOS work too */
     if (vga.attr.mode_control & 1) {
-        if (vga.gfx.mode & 0x40) VGA_SetMode((et3k.biosMode<=0x13)?M_VGA:M_LIN8); // Ugly...
-        else VGA_SetMode((et3k.biosMode<=0x13)?M_EGA:M_LIN4);
+        if (vga.gfx.mode & 0x40) VGA_SetMode(et3k_hires256() ? M_LIN8 : M_VGA);
+        else VGA_SetMode(ET3K_WidePlanar() ? M_LIN4 : M_EGA);
     } else {
         VGA_SetMode(M_TEXT);
     }
+    VGA_SetupHandlers();
 }
 
 void SetClock_ET3K(Bitu which,Bitu target) {
@@ -991,10 +1621,12 @@ Bitu GetClock_ET3K() {
 }
 
 bool AcceptsMode_ET3K(Bitu mode) {
-    return mode <= 0x37 && mode != 0x2f && VideoModeMemSize(mode) < vga.mem.memsize;
+    // 21h (132x60) and 2Ah (100x40) are ET4000 BIOS text modes, 2Fh needs more than 256KB
+    return mode <= 0x37 && mode != 0x21 && mode != 0x2a && mode != 0x2f && VideoModeMemSize(mode) < vga.mem.memsize;
 }
 
 void SVGA_Setup_TsengET3K(void) {
+    Tseng_RegisterKeyPorts();
     svga.write_p3d5 = &write_p3d5_et3k;
     svga.read_p3d5 = &read_p3d5_et3k;
     svga.write_p3c5 = &write_p3c5_et3k;
@@ -1008,13 +1640,15 @@ void SVGA_Setup_TsengET3K(void) {
     svga.get_clock = &GetClock_ET3K;
     svga.accepts_mode = &AcceptsMode_ET3K;
 
+    // Same clock set as the ET4000 boards. The Tseng ET3000 BIOS uses clock 2 (32.514MHz) for the
+    // 1024x768 mode 37h at two pixels per clock (65MHz pixel rate, 60Hz).
     VGA_SetClock(0,CLK_25);
     VGA_SetClock(1,CLK_28);
-    VGA_SetClock(2,32400);
-    VGA_SetClock(3,35900);
-    VGA_SetClock(4,39900);
-    VGA_SetClock(5,44700);
-    VGA_SetClock(6,31400);
+    VGA_SetClock(2,32514);
+    VGA_SetClock(3,36000);
+    VGA_SetClock(4,40000);
+    VGA_SetClock(5,44900);
+    VGA_SetClock(6,31500);
     VGA_SetClock(7,37500);
 
     IO_RegisterReadHandler(0x3cd,read_p3cd_et3k,IO_MB);
@@ -1032,6 +1666,9 @@ void POD_Save_VGA_Tseng( std::ostream& stream )
 	// - pure struct data
 	WRITE_POD( &et4k, et4k );
 	WRITE_POD( &et3k, et3k );
+	WRITE_POD( &et4k6845, et4k6845 );
+	WRITE_POD( &tseng_p3bf, tseng_p3bf );
+	WRITE_POD( &tseng_key_unlocked, tseng_key_unlocked );
 }
 
 
@@ -1043,4 +1680,7 @@ void POD_Load_VGA_Tseng( std::istream& stream )
 	// - pure struct data
 	READ_POD( &et4k, et4k );
 	READ_POD( &et3k, et3k );
+	READ_POD( &et4k6845, et4k6845 );
+	READ_POD( &tseng_p3bf, tseng_p3bf );
+	READ_POD( &tseng_key_unlocked, tseng_key_unlocked );
 }

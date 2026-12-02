@@ -926,17 +926,22 @@ void CDROM_Interface_Image::CDAudioCallBack(Bitu len)
 			// 1. Consume
 			// ==========
 			if (player.bufferPos - player.bufferConsumed >= requested) {
-				if (player.ctrlUsed) {
-					for (uint8_t i=0; i < channels; i++) {
-						int16_t  sample;
-						int16_t* samples = (int16_t*)&player.buffer[player.bufferConsumed];
-						for (Bitu pos = 0; pos < requested / bytes_per_request; pos++) {
+				if (player.ctrlUsed && channels <= 2) {
+					int16_t* samples = (int16_t*)&player.buffer[player.bufferConsumed];
+					const Bitu frames = requested / bytes_per_request;
+					for (Bitu pos = 0; pos < frames; pos++) {
+						// read the frame first: a swapped routing would read a channel already overwritten
+						int16_t sample[2];
+						for (uint8_t i=0; i < channels; i++) {
+							const uint8_t source = (channels == 2) ? player.ctrlData.out[i] : 0;
 							#if defined(WORDS_BIGENDIAN)
-							sample = (int16_t)host_readw((HostPt) & samples[pos * 2 + player.ctrlData.out[i]]);
+							sample[i] = (int16_t)host_readw((HostPt) & samples[pos * channels + source]);
 							#else
-							sample = samples[pos * 2 + player.ctrlData.out[i]];
+							sample[i] = samples[pos * channels + source];
 							#endif
-							samples[pos * 2 + i] = (int16_t)(sample * player.ctrlData.vol[i] / 255.0);
+						}
+						for (uint8_t i=0; i < channels; i++) {
+							samples[pos * channels + i] = (int16_t)(sample[i] * player.ctrlData.vol[i] / 255.0);
 						}
 					}
 				}
@@ -1797,7 +1802,6 @@ bool CDROM_Interface_Image::AddTrack(Track &curr, int &shift, int prestart, int 
 	if (curr.number <= 1) return false;
 	if (prev.number + 1 != curr.number) return false;
 	if (curr.start < prev.start + prev.length) return false;
-	if (curr.length < 0) return false;
 
 	tracks.push_back(curr);
 	return true;

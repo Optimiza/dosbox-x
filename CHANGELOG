@@ -1,4 +1,187 @@
 Next version:
+  - [AI] Tseng ET4000: 6845 compatibility mode (CRTC 34h bit 7, ET4000 data
+    book). CRTC indexes 0-8 are the 6845 registers, 3D8h/3B8h the CGA/MDA
+    mode register, 3D9h the CGA color select and 3DEh the AT&T mode
+    register (double scan); CGA text, 320x200 and 640x200 graphics, MDA
+    text and Hercules 720x348 graphics with the second page are shown from
+    the VGA memory as the data book sets it up. With BDA 0487h bit 4 set the
+    Tseng BIOS passes INT 10h to the system BIOS (INT 42h, F000:F065), which
+    now sets the CGA/MDA modes on these registers, for DOSBox-X's own BIOS
+    and for the Tseng ROM images, so the Tseng TVDIAG "Set CGA mode" and
+    "Set MDA mode" work. The board's translation ROM, which converts the
+    CGA/MDA/EGA timings for a VGA monitor, is not available: with CRTC 34h
+    bit 5 set the display runs at the VGA rates instead (TVDIAG "Set EGA
+    mode" with the Tseng BIOS: 640x350 70Hz).
+  - [AI] Tseng ET3000/ET4000: DOSBox-X's own BIOS has the whole Tseng
+    copyright and version string at C000:0062h like the Tseng BIOSes
+    (ET4000 "04/07/93 V8.01X", ET3000 "02/23/89 V8.00X"), so Tseng
+    TVDIAG shows the BIOS version and the translation ROM.
+  - [AI] Tseng ET3000/ET4000, checked with the Tseng TVDIAG diagnostics:
+    DOSBox-X's own BIOS draws text in the 1024x768 and 1280x1024 16-color
+    modes and in the 256-color SVGA modes (through the 3CDh segment, as
+    the Tseng BIOS does; the labels of these screens were missing). INT
+    10h AX=10F1h reports the Sierra 15/16-bit DAC (02h) as the Tseng V8.0x
+    BIOS does, so programs use the 16-bit HiColor modes; AX=10F0h returns
+    AX=0110h for a mode it can't set and leaves the mode alone; the BIOS
+    data area keeps the 256-color mode number (2Eh, 30h) in the HiColor
+    modes instead of 96h/98h. ET3000: CRTC 25h bit 7 interlace (the Tseng
+    ET3000 BIOS's interlaced 1024x768 showed only the top half at twice the
+    refresh rate). (joncampbell123)
+  - [AI] Tseng ET4000, checked against the ET4000 data book (1990) and the
+    Tseng ET4000 VGA User's Guide: TS index 7 bit 6 divides the clock by
+    two. The board's clock oscillators are the doubled set (50.35-89.8MHz)
+    the Tseng V8.0x BIOSes are made for, so the BIOS modes have the
+    documented timings: 800x600 56Hz (35.5kHz), 132 column text 70Hz,
+    1024x768 interlaced 43.5Hz (35.5kHz), 1280x1024 interlaced 43.5Hz
+    (48kHz, was half), and the HiColor modes (320x200 was 140Hz,
+    640x350 and 640x400 62.5Hz with DOSBox-X's own BIOS, which now
+    programs the Tseng BIOS HiColor register values). The Tseng VGA-4000
+    with its V1.x BIOS has the standard clocks (25.175-44.9MHz); new
+    [video] option "tseng et4000 clocks" (auto: by the VGA BIOS ROM
+    image, standard, doubled). The Sierra HiColor DAC command register is
+    one-shot: the ET4000 V8.06X BIOS no longer leaves every mode in 16-bit
+    HiColor. The KEY no longer protects CRTC 35h (CRTC 11h bit 7 does);
+    CRTC 34h bit 0 inverts clock select bit 0; the feature connector bits
+    of 3C2h read 0 while the KEY is locked. ET3000: standard clocks, clock
+    2 is 32.514MHz. (joncampbell123)
+  - [AI] Tseng ET3000 and ET4000: the KEY that protects the extended
+    registers is emulated. Writing 03h to port 3BFh and then A0h to 3D8h
+    (3B8h with a monochrome CRTC) unlocks them, 29h locks them again;
+    while locked, writes to ET4000 CRTC 31h, 32h, 34h-37h, 3Fh, TS 6, 7
+    and ATC 16h, 17h, and ET3000 CRTC 24h are ignored (reads still work,
+    the Tseng BIOSes read CRTC 37h and 24h while locked). As the Tseng
+    BIOSes do, DOSBox-X's own BIOS locks them after a mode set. The new
+    [video] option "tseng extension key=false" keeps them unlocked, as
+    before, for programs that use them without unlocking them first.
+    The ET4000 BIOSes no longer start in monochrome mode 7: monitor
+    sensing through the DAC comparator (3C2h bit 4) now works on the
+    Tseng cards too. (joncampbell123)
+  - [AI] Tseng ET3000 and ET4000, checked against the Tseng ET3000 BIOS
+    V8.00X and the ET4000 BIOSes V1.1, V1.21, V8.01X and V8.06X: the
+    Tseng ET3000 BIOS now sets up the card for a VGA monitor (the feature
+    connector bits in 3C2h read 0) instead of EGA/CGA timings. ET3000:
+    the 256-color 640x350/640x480 modes (ATC 16h bit 4, 8 bytes per CRTC
+    address, linear CPU access with chain 4 off) and the 1024x768
+    16-color mode (TS index 7 bit 6, two pixels per clock) work, and the
+    mode is decided from the registers so the Tseng BIOS's modes display
+    right. DOSBox-X's own BIOS programs the Tseng BIOS register values
+    (timings, clocks, extended registers) and has the text modes 21h
+    (132x60, ET4000), 26h (80x60) and 2Ah (100x40, ET4000) and the
+    ET4000 font heights in 22h-24h; the pictures match those of the
+    Tseng BIOSes. The ET4000 1024x768 and 1280x1024 modes keep their
+    non-interlaced timings (the Tseng BIOS defaults to 43Hz interlaced).
+    (joncampbell123)
+  - [AI] ATI Mach8: Windows 3.1 runs with its IBM 8514/A driver (8514.DRV)
+    at 1024x768 256 colors, with text, icons, menus and scroll bars drawn
+    by the 8514/A engine. The engine now does, on the Mach8, what the
+    8514/A does and the S3 engine did not: read commands that return
+    pixels through PIX_TRANS (GP_STAT DATA READY), the write mask, the
+    read mask's plane order (bit n+1 selects plane n), across plane host
+    data on a 16-bit bus (4 pixels per byte), and pixel data with mix
+    select 2 when a mix source is CPU data. The VGA blanking its own
+    screen no longer blanks the 8514/A picture. The mouse pointer is not
+    drawn right yet. (joncampbell123)
+  - [AI] ATI Mach8 (machine=svga_ati_mach8), first stage: an ATI Graphics
+    Ultra, the 28800-4 VGA with the Mach8 8514/A compatible accelerator
+    and 1MB of its own video memory. The 8514/A display registers, the
+    passthrough switch between the VGA and the 8514/A picture, the 8514/A
+    DAC ports and the 8514/A drawing engine (DOSBox-X's S3 engine, drawing
+    into the Mach8 memory) work, as do the Mach8 ATI mode CRT pitch, offset
+    and clock select. 8514/A programs that program the registers directly
+    show 640x480 and 1024x768 256-color pictures, with DOSBox-X's own BIOS
+    and with the ATI Graphics Ultra BIOS. Not done yet: the ATI extended
+    drawing engine, Windows drivers. See MACH8-TODO.md. (joncampbell123)
+  - [AI] S3 and Mach8: the 8514/A registers CUR_X, CUR_Y, the step
+    registers, ERR_TERM (all 16 bits) and MAJ_AXIS_PCNT read back, as on
+    the 8514/A. (joncampbell123)
+  - [AI] ATI 28800 (VGA Wonder+, XL, XL24): DOSBox-X's own VGA BIOS uses
+    the ATI VGA Wonder XL BIOS register values for all extended modes,
+    including the text modes: 132x25 (23h, 27h) now has an 8x16 font and
+    400 lines at VGA timing on these cards, as with the XL BIOS. VGA
+    Wonder XL: fixed a black screen with the ATI XL BIOS, whose Sierra DAC
+    check left the PEL mask at 0 (DOSBox-X's own hidden DAC register
+    counter sent the PEL mask write that follows the command register
+    write to the wrong register). (joncampbell123)
+  - [AI] ATI VGA Wonder XL (machine=svga_ati_vgawonderxl, 28800-5) and
+    XL24 (machine=svga_ati_vgawonderxl24, 28800-6): the 28800 emulation
+    of the VGA Wonder+ with up to 1MB of video memory (B0h bits 3-4), the
+    chip revision in AAh, ROM paging, and mode 64h (1024x768 256 colors).
+    The XL has a Sierra HiColor DAC (3C6h command register, "sierra
+    ramdac" option) and mode 72h (640x480 32K colors). With the ATI VGA
+    Wonder XL BIOS (ATI_VGAWonder_XL.bin, the default ROM file name) all
+    of its modes draw the same as with DOSBox-X's own VGA BIOS. Not
+    emulated: the XL24's 24-bit DAC and its modes 73h and 75h, and the
+    28800-6 extended CRTC bits. (joncampbell123)
+  - [AI] ATI VGA Wonder+ (machine=svga_ati_vgawonderplus): ROM paging,
+    so a 64KB 28800 BIOS such as the ATI VGA Wonder XL BIOS runs: only
+    C000:0000-7FFF is decoded and A4h/A5h page 4KB of the ROM into each
+    of C000:4000-7FFF. With it the XL BIOS sets its extended modes, and
+    DOSBox-X's own VGA BIOS now uses the XL BIOS register values for the
+    graphics modes, adding mode 55h (1024x768 16-color planar, B3h bit 6)
+    and mode 6Ah (800x600 16-color). Modes 54h, 55h, 61h-63h, 65h, 67h
+    and 6Ah draw the same with both BIOSes. (joncampbell123)
+  - [AI] VGA: planar (unchained) memory writes go through the write bank,
+    not the read bank, for SVGA chipsets with separate read and write
+    banks. (joncampbell123)
+  - [AI] ATI VGA Wonder+ (ATI 28800-2, machine=svga_ati_vgawonderplus)
+    emulation. Same as the VGA Wonder apart from the 28800 registers: the
+    extended 256-color mode is B0h bit 5 only (8 bytes per CRTC address),
+    B0h bit 4 is the memory size, display start bit 17 is A3h bit 4,
+    separate read and write banks (B2h, enabled by BEh bit 3), interlace
+    in BEh bit 1, and the 18810 clock chip (B9h bit 1, BEh bit 4). With
+    DOSBox-X's own VGA BIOS it has the same modes as the VGA Wonder, with
+    the VGA Wonder register values converted to the 28800 registers, as
+    there is no VGA Wonder+ BIOS image to take them from. WHATVGA finds an
+    ATI 28800-2 with 512KB and passes its read/write bank test.
+    (joncampbell123)
+  - [AI] ATI VGA Wonder (ATI 18800, machine=svga_ati_vgawonder) SVGA
+    emulation. The extended registers at 1CEh/1CFh (index 80h-BFh) now
+    work: 64KB bank switching (B2h), the 256-color modes (B0h), the 512KB
+    memory organization in which the CRTC fetches 8 bytes per address
+    (B0h bit 4), display start bits 16-17, the clock select and divider
+    (B2h, B8h), the 16-color packed pixel mode 65h and the 1024x768
+    4-color mode 67h (B6h), and the 93C46 EEPROM that holds the card's
+    setup (B3h/B7h). DOSBox-X's own VGA BIOS has the ATI modes 23h, 27h,
+    33h, 37h, 54h, 5Bh, 61h, 62h, 63h, 65h and 67h, set with the register
+    values of the ATI VGA Wonder V3-1.02 BIOS, and INT 10h AX=12xxh
+    BX=5506h returns a mode table (WHATVGA uses it to find out whether a
+    mode exists). The real ATI BIOS (vga bios use rom image=true,
+    VGA_Wonder_V3-1.02.bin) now starts and sets all of its modes: it needs
+    INT 42h at F000:F065h, monitor sensing through the DAC (3C2h bit 4) and
+    the EEPROM, which is set up for a multisync monitor. Mode 67h colors
+    follow the WHATVGA notes (fixed 4-color palettes) and are not checked
+    against real hardware. (joncampbell123)
+  - [AI] Added machine=svga_ati_egavgawonder: the ATI VGA Wonder with its
+    EEPROM set up for EGA emulation and an EGA monitor on the 9-pin
+    connector. With the ATI ROM BIOS the card comes up as an EGA (EGA
+    switch setting 9, 350-line text, no VGA modes) and the picture is the
+    6-bit TTL output as an EGA monitor shows it, in 64 colors or in 16
+    RGBI colors for 200-line modes. Without the ATI ROM BIOS this machine
+    type is EGA emulation (machine=ega) with the ATI ROM signature and the
+    ATI extended registers holding the values the ATI BIOS sets in EGA
+    mode. (joncampbell123)
+  - [AI] VGA: bit 2 of the CRTC mode control register (3D4h index 17h)
+    doubles the vertical timings and the line compare, as on real VGA
+    hardware. The ATI VGA Wonder BIOS uses it for its 800x600 modes.
+    (joncampbell123)
+
+2026.12.01:
+  - [AI] PCjr: INT 10h AH=05h AL=80h-83h (CRT/CPU page registers) waits for
+    vertical retrace before it reads or writes port 3DFh, as the IBM PCjr
+    BIOS does, so a page flip takes effect between frames. Programs that
+    flip pages this way, such as The Train: Escape to Normandy, no longer
+    tear on machine=pcjr. machine=tandy still writes 3DFh at once, as the
+    Tandy 1000 BIOS versions 01.02.00 and 02.00 do. (joncampbell123)
+  - [AI] EGA/VGA: bit 0 of the input status register (port 3DAh) follows
+    the display enable signal: it is set from the end of the active display
+    in each line to the end of the line (border, blanking, retrace) and
+    below the active display, not only during horizontal blanking. In VGA
+    mode 0Dh blanking ends before the line does, so bit 0 read 0 at the end
+    of the last displayed line. Commander Keen 4-6 find the start of
+    vertical blanking by reading bit 0 several times in a row, missed it
+    every frame, waited for their timeout and changed the start address and
+    panning in mid-picture, so scrolling stuttered and flickered with
+    machine=vgaonly. (joncampbell123)
   - [AI] CPU: a memory access through a null selector in DS, ES, FS or GS
     in protected mode raises a General Protection fault, as on the CPU
     (with "segment limits", the default). Before, the access went to
@@ -574,6 +757,8 @@ Next version:
   - CHOICE: Fixed error message to match genuine MS-DOS (maron2000)
   - Fixed Ctrl+C handling in INT 21h/AH=08h and termination status in AH=4Dh
     (zhro)
+  - Release directory search cache after it is not required (maron2000)
+  - Make background CPU cycle throttling configurable (zhro)
 
 2026.10.01:
   - Fixed DOS FCB operations trying to read/write from device_CON when performed
